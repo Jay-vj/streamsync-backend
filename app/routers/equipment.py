@@ -11,11 +11,9 @@ class EquipmentCategoryCreate(BaseModel):
 class EquipmentCreate(BaseModel):
     category_id: int
     name: str
-    qr_code: str | None = None
+    total_quantity: int = 1
+    available_quantity: int = 1
     status: str = "available"
-    purchase_price: float | None = None
-    purchase_date: str | None = None
-    notes: str | None = None
 
 @router.get("/equipment-categories")
 def get_equipment_categories():
@@ -32,7 +30,9 @@ def create_equipment_category(payload: EquipmentCategoryCreate):
 
 @router.get("/equipment")
 def get_equipment():
-    response = supabase.table("equipment").select("*").execute()
+    response = supabase.table("equipment").select(
+        "*, equipment_categories(name)"
+    ).execute()
     return response.data
 
 @router.post("/equipment")
@@ -40,10 +40,8 @@ def create_equipment(payload: EquipmentCreate):
     response = supabase.table("equipment").insert({
         "category_id": payload.category_id,
         "name": payload.name,
-        "qr_code": payload.qr_code,
+        "total_quantity": payload.total_quantity,
+        "available_quantity": payload.available_quantity,
         "status": payload.status,
-        "purchase_price": payload.purchase_price,
-        "purchase_date": payload.purchase_date,
-        "notes": payload.notes,
     }).execute()
     return response.data
