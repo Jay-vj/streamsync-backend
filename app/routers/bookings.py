@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from app.dependencies.auth import get_current_user
 from app.config import supabase
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime
-from app.utils.email import send_email
+from app.services.booking_notification import send_approval_email
 from app.utils.booking_lifecycle import (
     payment_deadline,
     format_deadline_pht,
@@ -406,7 +406,12 @@ def get_all_bookings(user=Depends(get_current_user)):
 
 
 @router.patch("/{booking_id}")
-def update_booking_status(booking_id: int, status: str, user=Depends(get_current_user)):
+def update_booking_status(
+    booking_id: int,
+    background_tasks: BackgroundTasks,
+    status: str,
+    user=Depends(get_current_user),
+):
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     if status not in ("approved", "declined", "completed", "cancelled"):
@@ -437,13 +442,14 @@ def update_booking_status(booking_id: int, status: str, user=Depends(get_current
         # approving, this confirms it now; otherwise it stays "approved, awaiting payment".
         confirmed = finalize_confirmed_booking(booking_id)
 
-        # FR-08 Automated Email Notifications
+        # FR-08 Automated Email Notifications (with the booking details PDF attached)
         if client_id:
             user_row = supabase.table("users").select("email, name").eq("id", client_id).execute()
             if user_row.data and user_row.data[0].get("email"):
                 name = user_row.data[0].get("name", "there")
                 event_name = updated_booking["event_name"]
                 event_date = updated_booking["event_date"]
+                deadline_text = format_deadline_pht(deadline)
 
                 if confirmed:
                     subject = f"Your booking for '{event_name}' is confirmed!"
@@ -451,6 +457,7 @@ def update_booking_status(booking_id: int, status: str, user=Depends(get_current
                         f"<p>Hi {name},</p>"
                         f"<p>Your booking for <strong>{event_name}</strong> on {event_date} has been "
                         f"approved and your downpayment is verified. You're all set!</p>"
+                        f"<p>Your booking details are attached as a PDF.</p>"
                     )
                 else:
                     subject = f"Your booking for '{event_name}' is approved — downpayment due"
@@ -460,14 +467,19 @@ def update_booking_status(booking_id: int, status: str, user=Depends(get_current
                         f"has been approved.</p>"
                         f"<p>To confirm it, please pay the 50% downpayment and upload your proof from "
                         f"<strong>Billing &amp; Payments</strong> by "
-                        f"<strong>{format_deadline_pht(deadline)}</strong>.</p>"
+                        f"<strong>{deadline_text}</strong>.</p>"
                         f"<p>If we don't receive the downpayment by then, the booking will be released "
                         f"and the equipment made available to other clients.</p>"
+                        f"<p>Your booking details are attached as a PDF.</p>"
                     )
 
-                try:
-                    send_email(to=user_row.data[0]["email"], subject=subject, html=html)
-                except Exception as e:
-                    print(f"[bookings] approval email failed: {e}")
+                # Runs after the response is sent, so the admin's click stays fast.
+                # send_approval_email builds the PDF, emails it via Gmail, and falls
+                # back to the plain email if the PDF/Gmail step fails.
+                background_tasks.add_task(
+                    send_approval_email,
+                    user_row.data[0]["email"], subject, html,
+                    updated_booking, name, bool(confirmed), deadline_text,
+                )
 
     return updated_booking

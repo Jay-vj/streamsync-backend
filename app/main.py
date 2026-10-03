@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-
+from app.routers import staff_portal
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import supabase
@@ -16,6 +16,7 @@ from app.routers import (
     staff_deployment,
 )
 from app.routers import qrcode as qrcode_router
+from app.routers import otp
 from app.utils.booking_lifecycle import expire_unpaid_bookings
 
 EXPIRY_INTERVAL_SECONDS = 600  # check for unpaid, expired bookings every 10 minutes
@@ -70,6 +71,8 @@ app.include_router(inventory_logs.router)
 app.include_router(payments.router)
 app.include_router(qrcode_router.router)
 app.include_router(staff_deployment.router)
+app.include_router(otp.router)
+app.include_router(staff_portal.router)
 
 
 @app.get("/health")
@@ -80,3 +83,6 @@ def health_check():
 @app.get("/whoami")
 def whoami(user: dict = Depends(get_current_user)):
     return user
+
+
+
