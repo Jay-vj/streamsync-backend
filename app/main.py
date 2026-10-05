@@ -1,28 +1,33 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
-from app.routers import staff_portal
+
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
+
 from app.config import supabase
 from app.dependencies.auth import get_current_user
-from app.routers import analytics
-from app.routers import contact
 from app.services.arima_forecast import warm_up as warm_up_arima
-from app.routers import bookings, payments, admin_billing, admin_users
+from app.utils.booking_lifecycle import expire_unpaid_bookings
+
+# Routers
 from app.routers import (
-    chatbot,
-    equipment,
+    admin_billing,
+    admin_users,
+    analytics,
     bookings,
-    maintenance,
+    chatbot,
+    contact,
+    equipment,
     equipment_ai,
     inventory_logs,
+    maintenance,
+    otp,
     payments,
+    qrcode as qrcode_router,
     staff_deployment,
+    staff_portal,
 )
-from app.routers import qrcode as qrcode_router
-from app.routers import admin_billing
-from app.routers import otp
-from app.utils.booking_lifecycle import expire_unpaid_bookings
 
 EXPIRY_INTERVAL_SECONDS = 600  # check for unpaid, expired bookings every 10 minutes
 
@@ -56,19 +61,30 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="StreamSync API", lifespan=lifespan)
 
+# Base origins for local development
+base_origins = [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://localhost:3000",
+    "https://surround-kinswoman-anthill.ngrok-free.dev",
+]
+
+# Read ALLOWED_ORIGINS from environment variables (comma-separated for live hosting)
+allowed_env = os.getenv("ALLOWED_ORIGINS", "")
+env_origins = [o.strip() for o in allowed_env.split(",") if o.strip()]
+
+# Combine base origins with environment origins while preserving uniqueness
+origins = list(set(base_origins + env_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://localhost:3000",
-        "https://surround-kinswoman-anthill.ngrok-free.dev",  # frontend ngrok tunnel — update if it changes
-    ],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Register Routers
 app.include_router(chatbot.router)
 app.include_router(admin_billing.router)
 app.include_router(equipment.router)
