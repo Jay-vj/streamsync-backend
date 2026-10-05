@@ -48,7 +48,7 @@ MONTHLY_ORIGIN_SPACING = 3      # MONTHLY CUT-OFFS ARE 3 MONTHS APART
 MAPE_TARGET = 15.0              # MANUSCRIPT SUCCESS CRITERION 
 INTERVAL_ALPHA = 0.2            # 80% PREDICTION INTERVAL SHOWN ON THE DASHBOARD
 HISTORY_MONTHS = None           # None = train on all the quotations provided; a number = only the most recent N months
-MODEL_VERSION = 3               # bump this after changing the model code, so the saved forecast is refitted
+MODEL_VERSION = 4               # bump this after changing the model code, so the saved forecast is refitted
 
 
 DATASET_PATH = Path(
@@ -197,6 +197,12 @@ def _fetch_system_bookings():
     return df
 
 
+def _dataset_hash() -> str:
+    """Content hash of the dataset (line endings ignored), so the saved forecast stays valid after
+    uploading the project to GitHub, another laptop, or a server like Render."""
+    return hashlib.sha256(DATASET_PATH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def _gather_inputs():
     dataset_events, category_share = _load_dataset()
     system_events = _fetch_system_bookings()
@@ -211,7 +217,7 @@ def _gather_inputs():
     fingerprint_src = json.dumps({
         "settings": {"history_months": HISTORY_MONTHS, "version": MODEL_VERSION},
         "current": str(current_month.date()),
-        "dataset_mtime": _dataset_cache["mtime"], 
+        "dataset_hash": _dataset_hash(), 
         "system" : sorted(f"{m.date()}|{t}" for m, t in zip(system_events["month"], system_events["event_type"]))
     })
 

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import supabase
+from app.config import supabase  # noqa: F401  (loads .env and creates the Supabase client at startup)
 from app.dependencies.auth import get_current_user
 from app.services.arima_forecast import warm_up as warm_up_arima
 from app.utils.booking_lifecycle import expire_unpaid_bookings
@@ -48,7 +48,7 @@ async def _expiry_loop():
 async def lifespan(app: FastAPI):
     # Runs when the server starts...
     task = asyncio.create_task(_expiry_loop())
-    # Fit the ARIMA forecast in the background so the admin Analytics page loads fast.
+    # Load (or fit) the ARIMA forecast in the background so the admin Analytics page loads fast.
     asyncio.create_task(asyncio.to_thread(warm_up_arima))
     yield
     # ...and when it shuts down.
@@ -61,30 +61,35 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="StreamSync API", lifespan=lifespan)
 
-# Base origins for local development
-base_origins = [
+# ------------------------------------------------------------------ CORS
+# Sites allowed to call this backend from the browser.
+BASE_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:5174",
     "http://localhost:3000",
+    "https://streamsync-frontend.vercel.app",
     "https://surround-kinswoman-anthill.ngrok-free.dev",
 ]
 
-# Read ALLOWED_ORIGINS from environment variables (comma-separated for live hosting)
-allowed_env = os.getenv("ALLOWED_ORIGINS", "")
-env_origins = [o.strip() for o in allowed_env.split(",") if o.strip()]
+# Extra sites can be added on the server without changing code:
+# ALLOWED_ORIGINS=https://my-domain.com,https://another-site.com
+env_origins = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
-# Combine base origins with environment origins while preserving uniqueness
-origins = list(set(base_origins + env_origins))
+# Keep the order, drop duplicates.
+origins = list(dict.fromkeys(BASE_ORIGINS + env_origins))
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    # Also allow Vercel preview deployments of the frontend, e.g.
+    # https://streamsync-frontend-abc123-stream-sync2.vercel.app
+    allow_origin_regex=r"https://streamsync-frontend(-[a-z0-9-]+)?\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Register Routers
+# ------------------------------------------------------------------ Routers
 app.include_router(chatbot.router)
 app.include_router(admin_billing.router)
 app.include_router(equipment.router)
