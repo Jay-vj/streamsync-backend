@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import os
-import time
+import re
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,6 +12,10 @@ from pydantic import BaseModel
 
 from app.dependencies.auth import get_current_user
 from app.config import supabase
+
+PHT = dt.timezone(dt.timedelta(hours=8))  # Philippines time (UTC+8), used for "is the event today?"
+# Set to True only for testing with a single account (lets staff scan their own QR)
+ALLOW_SELF_CHECKIN = False
 
 router = APIRouter(prefix="/staff-portal", tags=["staff-portal"])
 
@@ -40,6 +44,15 @@ class EmergencyBody(BaseModel):
     reason: Optional[str] = None
 
 
+class EquipmentCheckInBody(BaseModel):
+    equipment_ids: List[int] = []
+
+
+class ScanBody(BaseModel):
+    token: str
+    confirm: bool = False
+
+
 # ---------------------------------------------------------------
 # Availability
 # ---------------------------------------------------------------
@@ -62,23 +75,55 @@ def get_availability(
         .data
     )
 
-    result = []
+    by_date = {}
     for r in rows:
         available = bool(r.get("is_available"))
-        result.append({
+        by_date[r["available_date"]] = {
             "date": r["available_date"],
             "morning": available and bool(r.get("morning", True)),
             "afternoon": available and bool(r.get("afternoon", True)),
             "evening": available and bool(r.get("evening", True)),
-        })
-    return result
+            "conflict": None,
+        }
+
+    # days where this staff member already has an assigned shift
+    mine = (
+        supabase.table("staff_assignments")
+        .select("booking_id")
+        .eq("staff_id", staff_id)
+        .neq("status", "cancelled")
+        .execute()
+        .data
+    )
+    if mine:
+        bookings = (
+            supabase.table("bookings")
+            .select("event_name, event_date")
+            .in_("id", list({m["booking_id"] for m in mine}))
+            .neq("status", "cancelled")
+            .gte("event_date", start.isoformat())
+            .lte("event_date", end.isoformat())
+            .execute()
+            .data
+        )
+        for b in bookings:
+            entry = by_date.setdefault(
+                b["event_date"],
+                {"date": b["event_date"], "morning": False, "afternoon": False, "evening": False, "conflict": None},
+            )
+            label = f"Assigned: {b['event_name']}"
+            entry["conflict"] = f"{entry['conflict']}, {label}" if entry["conflict"] else label
+
+    return sorted(by_date.values(), key=lambda x: x["date"])
 
 
 @router.put("/availability")
 def save_availability(body: AvailabilityUpdate, user=Depends(get_current_user)):
     staff_id = require_staff(user)
-    if not body.days or len(body.days) > 31:
-        raise HTTPException(status_code=400, detail="Provide between 1 and 31 days")
+    if len(body.days) > 31:
+        raise HTTPException(status_code=400, detail="Provide at most 31 days")
+    if not body.days:
+        return {"saved": 0}  # e.g. every day is locked by an assigned shift
 
     dates = [d.date.isoformat() for d in body.days]
 
@@ -103,8 +148,8 @@ def save_availability(body: AvailabilityUpdate, user=Depends(get_current_user)):
 # ---------------------------------------------------------------
 # Assignments
 # Tables: staff_assignments, bookings, users
-# staff_assignments needs: acknowledged_at, emergency_declared,
-#                          emergency_reason, emergency_at
+# staff_assignments uses: status, acknowledged_at, emergency_declared,
+#   emergency_note, emergency_at, checked_in_at, checked_in_by
 # ---------------------------------------------------------------
 @router.get("/assignments")
 def get_assignments(user=Depends(get_current_user)):
@@ -115,8 +160,9 @@ def get_assignments(user=Depends(get_current_user)):
         # 1) my assignments
         mine = (
             supabase.table("staff_assignments")
-            .select("id, booking_id, role_assigned, acknowledged_at, emergency_declared")
+            .select("id, booking_id, role_assigned, acknowledged_at, emergency_declared, checked_in_at")
             .eq("staff_id", staff_id)
+            .neq("status", "cancelled")
             .execute()
             .data
         )
@@ -128,6 +174,7 @@ def get_assignments(user=Depends(get_current_user)):
             supabase.table("bookings")
             .select("id, event_name, event_date, start_time, end_time, venue")
             .in_("id", list({r["booking_id"] for r in mine}))
+            .neq("status", "cancelled")
             .gte("event_date", today)
             .execute()
             .data
@@ -161,13 +208,14 @@ def get_assignments(user=Depends(get_current_user)):
         for r in mine:
             b = bmap.get(r["booking_id"])
             if not b:
-                continue  # past booking
+                continue  # past or cancelled booking
             result.append({
                 "id": r["id"],
                 "title": b["event_name"],
                 "role": r.get("role_assigned") or "",
                 "status": "acknowledged" if r.get("acknowledged_at") else "pending",
                 "emergency_declared": bool(r.get("emergency_declared")),
+                "checked_in_at": r.get("checked_in_at"),
                 "date": b["event_date"],
                 "start_time": b.get("start_time"),
                 "end_time": b.get("end_time"),
@@ -184,13 +232,16 @@ def get_assignments(user=Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
 
-@router.patch("/assignments/{assignment_id}/acknowledge")
+@router.post("/assignments/{assignment_id}/acknowledge")
 def acknowledge_assignment(assignment_id: int, user=Depends(get_current_user)):
     staff_id = require_staff(user)
     try:
         res = (
             supabase.table("staff_assignments")
-            .update({"acknowledged_at": dt.datetime.now(dt.timezone.utc).isoformat()})
+            .update({
+                "acknowledged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "status": "confirmed",
+            })
             .eq("id", assignment_id)
             .eq("staff_id", staff_id)  # can only touch your own
             .execute()
@@ -212,7 +263,7 @@ def declare_emergency(
             supabase.table("staff_assignments")
             .update({
                 "emergency_declared": True,
-                "emergency_reason": (body.reason or "").strip() or None,
+                "emergency_note": (body.reason or "").strip() or None,
                 "emergency_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             })
             .eq("id", assignment_id)
@@ -223,19 +274,13 @@ def declare_emergency(
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
     if not res.data:
         raise HTTPException(status_code=404, detail="Assignment not found")
-    # TODO: notify admin/dispatch (e.g. insert into `notifications`)
+    # TODO: notify admin/dispatch (insert into `notifications`; needs the type enum labels)
     return {"id": assignment_id, "emergency_declared": True}
 
 
 # ---------------------------------------------------------------
-# Overview + check-in
-# Extra column needed:  staff_assignments.checked_in_at timestamptz
-# Check-in also logs rows into equipment_scan_logs.
+# Overview
 # ---------------------------------------------------------------
-class CheckInBody(BaseModel):
-    equipment_ids: List[int] = []
-
-
 def _event_hours(b: dict) -> float:
     try:
         s = dt.time.fromisoformat(b["start_time"])
@@ -248,6 +293,46 @@ def _event_hours(b: dict) -> float:
     if end < start:  # overnight event
         end += dt.timedelta(days=1)
     return (end - start).total_seconds() / 3600
+
+
+def _booking_equipment(booking_id: int) -> list:
+    """Equipment attached to a booking: [{id, name, tag, sn, qty}]."""
+    be = (
+        supabase.table("booking_equipment")
+        .select("equipment_id, quantity")
+        .eq("booking_id", booking_id)
+        .execute()
+        .data
+    )
+    if not be:
+        return []
+    eq_rows = (
+        supabase.table("equipment")
+        .select("id, name, qr_code, category_id")
+        .in_("id", [r["equipment_id"] for r in be])
+        .execute()
+        .data
+    )
+    eq_map = {e["id"]: e for e in eq_rows}
+    cat_ids = [c for c in {e.get("category_id") for e in eq_rows} if c]
+    cat_map = {}
+    if cat_ids:
+        cat_map = {
+            c["id"]: c["name"]
+            for c in supabase.table("equipment_categories").select("id, name").in_("id", cat_ids).execute().data
+        }
+    out = []
+    for r in be:
+        e = eq_map.get(r["equipment_id"])
+        if e:
+            out.append({
+                "id": e["id"],
+                "name": e["name"],
+                "tag": cat_map.get(e.get("category_id"), "Equipment"),
+                "sn": e.get("qr_code") or "-",
+                "qty": r.get("quantity") or 1,
+            })
+    return out
 
 
 @router.get("/overview")
@@ -271,6 +356,7 @@ def get_overview(user=Depends(get_current_user)):
             supabase.table("staff_assignments")
             .select("id, booking_id, role_assigned, acknowledged_at, checked_in_at")
             .eq("staff_id", staff_id)
+            .neq("status", "cancelled")
             .execute()
             .data
         )
@@ -279,8 +365,9 @@ def get_overview(user=Depends(get_current_user)):
 
         bookings = (
             supabase.table("bookings")
-            .select("id, client_id, event_name, event_type, event_date, start_time, end_time, venue, approved_by")
+            .select("id, client_id, event_name, event_type, event_date, start_time, end_time, venue")
             .in_("id", list({a["booking_id"] for a in mine}))
+            .neq("status", "cancelled")
             .execute()
             .data
         )
@@ -323,57 +410,11 @@ def get_overview(user=Depends(get_current_user)):
         a, b = upcoming[0]
         result["next_in_days"] = (dt.date.fromisoformat(b["event_date"]) - today).days
 
-        # client + event manager (approved_by) names/emails
-        people_ids = [i for i in {b.get("client_id"), b.get("approved_by")} if i]
-        people = {}
-        if people_ids:
-            for u in (
-                supabase.table("users").select("id, name, email").in_("id", people_ids).execute().data
-            ):
-                people[u["id"]] = u
-        client = people.get(b.get("client_id")) or {}
-        manager = people.get(b.get("approved_by"))
-
-        # equipment for this booking
-        equipment = []
-        be = (
-            supabase.table("booking_equipment")
-            .select("equipment_id, quantity")
-            .eq("booking_id", b["id"])
-            .execute()
-            .data
-        )
-        if be:
-            eq_rows = (
-                supabase.table("equipment")
-                .select("id, name, qr_code, category_id")
-                .in_("id", [r["equipment_id"] for r in be])
-                .execute()
-                .data
-            )
-            eq_map = {e["id"]: e for e in eq_rows}
-            cat_ids = [c for c in {e.get("category_id") for e in eq_rows} if c]
-            cat_map = {}
-            if cat_ids:
-                cat_map = {
-                    c["id"]: c["name"]
-                    for c in supabase.table("equipment_categories")
-                    .select("id, name")
-                    .in_("id", cat_ids)
-                    .execute()
-                    .data
-                }
-            for r in be:
-                e = eq_map.get(r["equipment_id"])
-                if not e:
-                    continue
-                equipment.append({
-                    "id": e["id"],
-                    "name": e["name"],
-                    "tag": cat_map.get(e.get("category_id"), "Equipment"),
-                    "sn": e.get("qr_code") or "-",
-                    "qty": r.get("quantity") or 1,
-                })
+        # client name
+        client = {}
+        if b.get("client_id"):
+            crow = supabase.table("users").select("id, name").eq("id", b["client_id"]).execute().data
+            client = crow[0] if crow else {}
 
         result["next"] = {
             "assignment_id": a["id"],
@@ -388,10 +429,7 @@ def get_overview(user=Depends(get_current_user)):
             "client_name": client.get("name") or "-",
             "event_code": f"LM-{b['event_date'].replace('-', '')}-{b['id']}",
             "checked_in_at": a.get("checked_in_at"),
-            "manager": (
-                {"name": manager.get("name"), "email": manager.get("email")} if manager else None
-            ),
-            "equipment": equipment,
+            "equipment": _booking_equipment(b["id"]),
         }
         return result
 
@@ -401,8 +439,13 @@ def get_overview(user=Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
 
+# ---------------------------------------------------------------
+# Staff equipment verification (the checklist in Staff Overview)
+# NOTE: this endpoint also sets checked_in_at itself, which bypasses
+# ALLOW_SELF_CHECKIN. Decide whether staff may check themselves in.
+# ---------------------------------------------------------------
 @router.post("/assignments/{assignment_id}/check-in")
-def checkin(assignment_id: int, body: CheckInBody, user=Depends(get_current_user)):
+def checkin(assignment_id: int, body: EquipmentCheckInBody, user=Depends(get_current_user)):
     staff_id = require_staff(user)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     try:
@@ -419,7 +462,9 @@ def checkin(assignment_id: int, body: CheckInBody, user=Depends(get_current_user
         checked_in_at = existing[0].get("checked_in_at")
         if not checked_in_at:  # keep the first arrival time
             checked_in_at = now
-            supabase.table("staff_assignments").update({"checked_in_at": now}).eq("id", assignment_id).execute()
+            supabase.table("staff_assignments").update(
+                {"checked_in_at": now, "checked_in_by": staff_id}
+            ).eq("id", assignment_id).execute()
 
         if body.equipment_ids:
             supabase.table("equipment_scan_logs").insert([
@@ -439,204 +484,184 @@ def checkin(assignment_id: int, body: CheckInBody, user=Depends(get_current_user
 
 
 # ---------------------------------------------------------------
-# Signed check-in QR token
+# Check-in QR + scanning
 # Set CHECKIN_SECRET in your backend .env, e.g. generate one with:
 #   python -c "import secrets; print(secrets.token_urlsafe(32))"
 # ---------------------------------------------------------------
-CHECKIN_TTL_SECONDS = 30 * 60  # token is valid for 30 minutes
-
-
-def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def _unb64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
 def _checkin_secret() -> bytes:
-    secret = os.getenv("CHECKIN_SECRET")
+    secret = os.getenv("CHECKIN_SECRET") or os.getenv("OTP_PEPPER") or ""
     if not secret:
-        raise HTTPException(status_code=500, detail="CHECKIN_SECRET is not set on the server")
+        raise HTTPException(status_code=500, detail="Check-in secret is not configured")
     return secret.encode()
 
 
-def create_checkin_token(assignment_id: int, booking_id: int):
-    payload = {
-        "a": assignment_id,
-        "b": booking_id,
-        "exp": int(time.time()) + CHECKIN_TTL_SECONDS,
-    }
-    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
-    sig = _b64(hmac.new(_checkin_secret(), body.encode(), hashlib.sha256).digest())
-    return f"{body}.{sig}", payload["exp"]
+def make_checkin_token(assignment_id: int, staff_id: str) -> str:
+    raw = json.dumps({"a": assignment_id, "s": str(staff_id)}, separators=(",", ":")).encode()
+    payload = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    sig = hmac.new(_checkin_secret(), payload.encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{payload}.{sig}"
 
 
-def verify_checkin_token(token: str) -> dict:
-    """Returns the payload {a, b, exp} or raises HTTPException(400)."""
+def parse_checkin_token(token: str) -> dict:
     try:
-        body, sig = token.split(".")
-        expected = _b64(hmac.new(_checkin_secret(), body.encode(), hashlib.sha256).digest())
+        payload, sig = (token or "").strip().rsplit(".", 1)
+        expected = hmac.new(_checkin_secret(), payload.encode(), hashlib.sha256).hexdigest()[:24]
         if not hmac.compare_digest(sig, expected):
             raise ValueError("bad signature")
-        payload = json.loads(_unb64(body))
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if not isinstance(data.get("a"), int):
+            raise ValueError("bad payload")
+        return data
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid QR code")
-    if payload.get("exp", 0) < time.time():
-        raise HTTPException(status_code=400, detail="QR code expired")
-    return payload
 
 
+def _extract_token(raw: str) -> str:
+    """The QR holds readable text ending in 'Code: <token>'. Accept that or a bare token."""
+    m = re.search(r"Code:\s*(\S+)", raw or "")
+    return m.group(1) if m else (raw or "").strip()
+
+
+def _fmt_time_12h(t) -> str:
+    try:
+        return dt.time.fromisoformat(str(t)).strftime("%I:%M %p").lstrip("0")
+    except Exception:
+        return ""
+
+
+def _fmt_date_short(iso) -> str:
+    try:
+        d = dt.date.fromisoformat(str(iso))
+        return f"{d.strftime('%b')} {d.day}, {d.year}"
+    except Exception:
+        return str(iso or "")
+
+
+# Both paths work: /qr (Availability Manager) and /qr-token (Staff Overview)
+@router.get("/assignments/{assignment_id}/qr")
 @router.get("/assignments/{assignment_id}/qr-token")
-def get_qr_token(assignment_id: int, user=Depends(get_current_user)):
+def get_assignment_qr(assignment_id: int, user=Depends(get_current_user)):
     staff_id = require_staff(user)
     try:
         rows = (
             supabase.table("staff_assignments")
-            .select("id, booking_id")
+            .select("id, booking_id, role_assigned, emergency_declared")
             .eq("id", assignment_id)
             .eq("staff_id", staff_id)  # only your own assignment
             .execute()
             .data
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
-    if not rows:
-        raise HTTPException(status_code=404, detail="Assignment not found")
-
-    token, exp = create_checkin_token(assignment_id, rows[0]["booking_id"])
-    return {"token": token, "expires_at": exp}
-
-
-# ---------------------------------------------------------------
-# Scanner side (admin / manager)
-# POST /staff-portal/check-in/verify
-#   confirm=false -> returns the booking details for the scanned QR
-#   confirm=true  -> also marks the staff member as checked in
-# ---------------------------------------------------------------
-SCANNER_ROLES = {"admin", "manager"}  # roles allowed to scan; edit to match your users.role values
-LOCAL_TZ = dt.timezone(dt.timedelta(hours=8))  # Philippines (UTC+8); used for "is the event today?"
-
-
-def require_scanner(user: dict) -> str:
-    if (user.get("role") or "").lower() not in SCANNER_ROLES:
-        raise HTTPException(status_code=403, detail="Admin or manager access required")
-    return user["user_id"]
-
-
-class VerifyBody(BaseModel):
-    token: str
-    confirm: bool = False
-
-
-def _booking_equipment(booking_id: int) -> list:
-    be = (
-        supabase.table("booking_equipment")
-        .select("equipment_id, quantity")
-        .eq("booking_id", booking_id)
-        .execute()
-        .data
-    )
-    if not be:
-        return []
-    eq_rows = (
-        supabase.table("equipment")
-        .select("id, name, qr_code, category_id")
-        .in_("id", [r["equipment_id"] for r in be])
-        .execute()
-        .data
-    )
-    eq_map = {e["id"]: e for e in eq_rows}
-    cat_ids = [c for c in {e.get("category_id") for e in eq_rows} if c]
-    cat_map = {}
-    if cat_ids:
-        cat_map = {
-            c["id"]: c["name"]
-            for c in supabase.table("equipment_categories").select("id, name").in_("id", cat_ids).execute().data
-        }
-    out = []
-    for r in be:
-        e = eq_map.get(r["equipment_id"])
-        if e:
-            out.append({
-                "id": e["id"],
-                "name": e["name"],
-                "tag": cat_map.get(e.get("category_id"), "Equipment"),
-                "sn": e.get("qr_code") or "-",
-                "qty": r.get("quantity") or 1,
-            })
-    return out
-
-
-@router.post("/check-in/verify")
-def verify_checkin(body: VerifyBody, user=Depends(get_current_user)):
-    require_scanner(user)
-    payload = verify_checkin_token(body.token.strip())  # raises 400 if invalid / expired
-
-    try:
-        rows = (
-            supabase.table("staff_assignments")
-            .select("id, booking_id, staff_id, role_assigned, checked_in_at")
-            .eq("id", payload["a"])
-            .execute()
-            .data
-        )
-        if not rows or rows[0]["booking_id"] != payload["b"]:
-            raise HTTPException(status_code=404, detail="This assignment no longer exists")
+        if not rows:
+            raise HTTPException(status_code=404, detail="Assignment not found")
         a = rows[0]
+        if a.get("emergency_declared"):
+            raise HTTPException(status_code=400, detail="An emergency was declared for this assignment")
 
         bk = (
             supabase.table("bookings")
-            .select("id, client_id, event_name, event_type, event_date, start_time, end_time, venue")
+            .select("event_name, event_date, start_time, end_time, venue")
             .eq("id", a["booking_id"])
             .execute()
             .data
         )
-        if not bk:
-            raise HTTPException(status_code=404, detail="Booking not found")
-        b = bk[0]
+        b = bk[0] if bk else {}
+        me = supabase.table("users").select("name").eq("id", staff_id).execute().data
+        staff_name = me[0]["name"] if me else ""
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
-        people = {
-            u["id"]: u
-            for u in supabase.table("users")
-            .select("id, name")
-            .in_("id", [i for i in {a["staff_id"], b.get("client_id")} if i])
+    token = make_checkin_token(a["id"], staff_id)
+    start, end = _fmt_time_12h(b.get("start_time")), _fmt_time_12h(b.get("end_time"))
+    lines = [
+        "STAFF CHECK-IN",
+        f"Event: {b.get('event_name', '')}",
+        f"Staff: {staff_name}" if staff_name else "",
+        f"Role: {a['role_assigned']}" if a.get("role_assigned") else "",
+        f"Date: {_fmt_date_short(b.get('event_date'))}" if b.get("event_date") else "",
+        f"Time: {start} - {end}" if start and end else "",
+        f"Venue: {b['venue']}" if b.get("venue") else "",
+        f"Code: {token}",
+    ]
+    return {"token": token, "text": "\n".join(line for line in lines if line)}
+
+
+@router.post("/check-in/verify")
+def check_in_verify(body: ScanBody, user=Depends(get_current_user)):
+    role = (user.get("role") or "").lower()
+    if role not in ("staff", "admin"):
+        raise HTTPException(status_code=403, detail="Staff or admin access required")
+    operator_id = user["user_id"]
+
+    data = parse_checkin_token(_extract_token(body.token))
+    try:
+        rows = (
+            supabase.table("staff_assignments")
+            .select("id, booking_id, staff_id, role_assigned, checked_in_at, emergency_declared")
+            .eq("id", data["a"])
             .execute()
             .data
-        }
+        )
+        if not rows or str(rows[0]["staff_id"]) != str(data.get("s")):
+            raise HTTPException(status_code=404, detail="Assignment not found")
+        a = rows[0]
 
-        today = dt.datetime.now(LOCAL_TZ).date().isoformat()
-        is_today = b["event_date"] == today
-        already = bool(a.get("checked_in_at"))
+        if a.get("emergency_declared"):
+            raise HTTPException(status_code=400, detail="This crew member declared an emergency for this event")
+        if str(a["staff_id"]) == str(operator_id) and role != "admin" and not ALLOW_SELF_CHECKIN:
+            raise HTTPException(
+                status_code=400,
+                detail="You can't check yourself in. Ask a teammate or the admin to scan your QR.",
+            )
+
+        bookings = (
+            supabase.table("bookings")
+            .select("event_name, event_date, start_time, end_time, venue, status, client_id")
+            .eq("id", a["booking_id"])
+            .execute()
+            .data
+        )
+        if not bookings:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        b = bookings[0]
+        if b["status"] not in ("approved", "completed"):
+            raise HTTPException(status_code=400, detail="This booking is not approved")
+
+        ids = [a["staff_id"]] + ([b["client_id"]] if b.get("client_id") else [])
+        people = supabase.table("users").select("id, name").in_("id", ids).execute().data
+        names = {u["id"]: u["name"] for u in people}
+
+        is_today = str(b["event_date"]) == dt.datetime.now(PHT).date().isoformat()
         checked_in_at = a.get("checked_in_at")
+        already = bool(checked_in_at)
 
         if body.confirm:
+            if already:
+                raise HTTPException(status_code=400, detail="Already checked in")
             if not is_today:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"This check-in is for {b['event_date']}, not today",
-                )
-            if not already:
-                checked_in_at = dt.datetime.now(dt.timezone.utc).isoformat()
-                supabase.table("staff_assignments").update({"checked_in_at": checked_in_at}).eq("id", a["id"]).execute()
+                raise HTTPException(status_code=400, detail="Check-in is only allowed on the event day")
+            checked_in_at = dt.datetime.now(dt.timezone.utc).isoformat()
+            supabase.table("staff_assignments").update(
+                {"checked_in_at": checked_in_at, "checked_in_by": operator_id}
+            ).eq("id", a["id"]).execute()
 
         return {
             "assignment_id": a["id"],
-            "staff_name": (people.get(a["staff_id"]) or {}).get("name") or "Unknown",
-            "staff_code": "STF-" + str(a["staff_id"])[:4].upper(),
-            "role": a.get("role_assigned") or "",
             "event_name": b["event_name"],
-            "event_type": str(b.get("event_type") or "").replace("_", " ").title(),
-            "client_name": (people.get(b.get("client_id")) or {}).get("name") or "-",
-            "date": b["event_date"],
-            "start_time": b.get("start_time"),
-            "end_time": b.get("end_time"),
+            "client_name": names.get(b.get("client_id")) or "-",
+            "role": a.get("role_assigned") or "",
+            "staff_name": names.get(a["staff_id"]) or "Staff",
+            "staff_code": f"STF-{str(a['staff_id'])[:4].upper()}",
+            "date": str(b["event_date"]),
+            "start_time": str(b.get("start_time") or ""),
+            "end_time": str(b.get("end_time") or ""),
             "venue": b.get("venue") or "TBD",
-            "equipment": _booking_equipment(b["id"]),
+            "equipment": _booking_equipment(a["booking_id"]),
             "is_today": is_today,
-            "already_checked_in": already,
+            "already_checked_in": already if not body.confirm else bool(checked_in_at),
             "checked_in_at": checked_in_at,
         }
     except HTTPException:

@@ -5,6 +5,10 @@ from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import supabase
 from app.dependencies.auth import get_current_user
+from app.routers import analytics
+from app.routers import contact
+from app.services.arima_forecast import warm_up as warm_up_arima
+from app.routers import bookings, payments, admin_billing, admin_users
 from app.routers import (
     chatbot,
     equipment,
@@ -16,6 +20,7 @@ from app.routers import (
     staff_deployment,
 )
 from app.routers import qrcode as qrcode_router
+from app.routers import admin_billing
 from app.routers import otp
 from app.utils.booking_lifecycle import expire_unpaid_bookings
 
@@ -38,6 +43,8 @@ async def _expiry_loop():
 async def lifespan(app: FastAPI):
     # Runs when the server starts...
     task = asyncio.create_task(_expiry_loop())
+    # Fit the ARIMA forecast in the background so the admin Analytics page loads fast.
+    asyncio.create_task(asyncio.to_thread(warm_up_arima))
     yield
     # ...and when it shuts down.
     task.cancel()
@@ -63,6 +70,7 @@ app.add_middleware(
 )
 
 app.include_router(chatbot.router)
+app.include_router(admin_billing.router)
 app.include_router(equipment.router)
 app.include_router(bookings.router)
 app.include_router(maintenance.router)
@@ -71,8 +79,11 @@ app.include_router(inventory_logs.router)
 app.include_router(payments.router)
 app.include_router(qrcode_router.router)
 app.include_router(staff_deployment.router)
-app.include_router(otp.router)
 app.include_router(staff_portal.router)
+app.include_router(otp.router)
+app.include_router(admin_users.router)
+app.include_router(analytics.router)
+app.include_router(contact.router)
 
 
 @app.get("/health")
@@ -83,6 +94,3 @@ def health_check():
 @app.get("/whoami")
 def whoami(user: dict = Depends(get_current_user)):
     return user
-
-
-
