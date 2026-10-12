@@ -17,6 +17,8 @@ from .payments import verify_payment as _verify_payment
 
 router = APIRouter(prefix="/admin/billing", tags=["admin-billing"])
 
+PHT = dt.timezone(dt.timedelta(hours=8))  # Philippines time (UTC+8)
+
 LOYALTY_NOTE = re.compile(r"Loyalty Discount Applied:\s*(\d+(?:\.\d+)?)%")
 
 # Bookings in these states never produce an invoice or payroll.
@@ -36,22 +38,28 @@ FALLBACK_RATES = {
 
 # ---------------------------------------------------------------- helpers
 
+def _today() -> dt.date:
+    """Today's date in Philippine time (servers such as Render run on UTC)."""
+    return dt.datetime.now(PHT).date()
+
+
 def require_admin(user: dict) -> None:
     if (user.get("role") or "").lower() != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
 
 
 def _run(query, label: str):
-    """Execute a Supabase query; turn any failure into a readable HTTP error.
+    """Execute a Supabase query; turn any failure into a clean HTTP error.
 
     Without this, a database error crashes the route and the browser reports it
-    as a confusing CORS / "Failed to fetch" error.
+    as a confusing CORS / "Failed to fetch" error. The real error is logged on
+    the server (Render > Logs) instead of being sent to the browser.
     """
     try:
         return query.execute().data or []
     except Exception as e:  # noqa: BLE001
         print(f"[admin_billing] {label} failed: {e}")
-        raise HTTPException(status_code=500, detail=f"{label} failed: {e}")
+        raise HTTPException(status_code=500, detail=f"{label} failed. Please try again.")
 
 
 def _is_billable(booking: dict) -> bool:
@@ -111,7 +119,7 @@ def billing_overview(user=Depends(get_current_user)):
         pays_by_booking.setdefault(p["booking_id"], []).append(p)
 
     now = dt.datetime.now(dt.timezone.utc)
-    today = dt.date.today()
+    today = _today()
 
     invoices = []
     discount_given = 0.0
@@ -252,6 +260,7 @@ def reject_payment_route(payment_id: int, body: RejectPaymentBody, user=Depends(
 
 
 # ---------------------------------------------------------------- pay rates
+# Table: staff_pay_rates (role text primary key, rate numeric). Roles are stored lower-case.
 
 def _load_rates() -> dict:
     """role (lower-case) -> rate. Falls back to built-in rates if the table is missing."""
@@ -306,15 +315,13 @@ def save_rates(body: RatesBody, user=Depends(get_current_user)):
         if removed:
             supabase.table("staff_pay_rates").delete().in_("role", removed).execute()
     except Exception as e:  # noqa: BLE001
-        print(f"[admin_billing] saving rates failed: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Could not save pay rates ({e}). Has the staff_pay_rates table been created?",
-        )
+        print(f"[admin_billing] saving rates failed (does the staff_pay_rates table exist?): {e}")
+        raise HTTPException(status_code=500, detail="Could not save pay rates. Please try again.")
     return {"saved": len(clean)}
 
 
 # ---------------------------------------------------------------- staff payroll
+# Table: staff_payouts (one row per staff member per half-month period).
 
 class PayrollPeriod(BaseModel):
     year: int
@@ -337,7 +344,7 @@ def _period_label(start: dt.date, end: dt.date) -> str:
 
 def _compute_period(start: dt.date, end: dt.date) -> dict:
     """staff_id -> {events, amount, roles} for events in the period that already happened."""
-    cutoff = min(end, dt.date.today())
+    cutoff = min(end, _today())
     if cutoff < start:
         return {}
 
@@ -389,7 +396,7 @@ def _existing_payouts(start: dt.date, end: dt.date) -> dict:
         .select("*")
         .eq("period_start", start.isoformat())
         .eq("period_end", end.isoformat()),
-        "Load payouts (has the staff_payouts table been created?)",
+        "Load payouts",
     )
     return {r["staff_id"]: r for r in rows}
 
