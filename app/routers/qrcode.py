@@ -7,6 +7,8 @@ import qrcode
 import io
 import base64
 
+from app.utils.inventory import usable_capacity
+
 router = APIRouter(prefix="/equipment", tags=["qrcode"])
 
 
@@ -48,7 +50,7 @@ def scan_equipment(scan: ScanRequest, user=Depends(get_current_user)):
     if scan.action not in ("checkout", "checkin"):
         raise HTTPException(status_code=400, detail="action must be 'checkout' or 'checkin'")
 
-    equipment = supabase.table("equipment").select("id, name, total_quantity, available_quantity").eq("id", scan.equipment_id).execute()
+    equipment = supabase.table("equipment").select("id, name, total_quantity, available_quantity, damaged_qty, under_repair_qty, lost_qty").eq("id", scan.equipment_id).execute()
     if not equipment.data:
         raise HTTPException(status_code=404, detail="Equipment not found")
 
@@ -60,7 +62,8 @@ def scan_equipment(scan: ScanRequest, user=Depends(get_current_user)):
             raise HTTPException(status_code=409, detail=f"'{item['name']}' has none available to check out")
         new_available = current_available - 1
     else:  # checkin
-        if current_available >= item["total_quantity"]:
+        # Units that are damaged / under repair / lost can't be "checked in" to the shelf.
+        if current_available >= usable_capacity(item):
             raise HTTPException(status_code=409, detail=f"'{item['name']}' is already fully checked in")
         new_available = current_available + 1
 

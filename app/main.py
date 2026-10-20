@@ -25,6 +25,7 @@ from app.routers import (
     otp,
     payments,
     qrcode as qrcode_router,
+    reports,
     staff_deployment,
     staff_portal,
 )
@@ -105,6 +106,7 @@ app.include_router(otp.router)
 app.include_router(admin_users.router)
 app.include_router(analytics.router)
 app.include_router(contact.router)
+app.include_router(reports.router)
 
 
 @app.get("/health")

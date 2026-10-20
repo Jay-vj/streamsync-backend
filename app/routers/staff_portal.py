@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import re
+import traceback
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,11 +14,23 @@ from pydantic import BaseModel
 from app.dependencies.auth import get_current_user
 from app.config import supabase
 
-PHT = dt.timezone(dt.timedelta(hours=8))  # Philippines time (UTC+8), used for "is the event today?"
+PHT = dt.timezone(dt.timedelta(hours=8))  # Philippines time (UTC+8)
 # Set to True only for testing with a single account (lets staff scan their own QR)
 ALLOW_SELF_CHECKIN = False
 
 router = APIRouter(prefix="/staff-portal", tags=["staff-portal"])
+
+
+def _today() -> dt.date:
+    """Today's date in Philippine time (servers such as Render run on UTC)."""
+    return dt.datetime.now(PHT).date()
+
+
+def _server_error(e: Exception) -> HTTPException:
+    """Log the real error on the server and return a generic message to the browser."""
+    print(f"[staff_portal] {type(e).__name__}: {e}")
+    traceback.print_exc()
+    return HTTPException(status_code=500, detail="Something went wrong. Please try again.")
 
 
 def require_staff(user: dict) -> str:
@@ -154,7 +167,7 @@ def save_availability(body: AvailabilityUpdate, user=Depends(get_current_user)):
 @router.get("/assignments")
 def get_assignments(user=Depends(get_current_user)):
     staff_id = require_staff(user)
-    today = dt.date.today().isoformat()
+    today = _today().isoformat()
 
     try:
         # 1) my assignments
@@ -228,8 +241,7 @@ def get_assignments(user=Depends(get_current_user)):
     except HTTPException:
         raise
     except Exception as e:
-        # readable error in the browser instead of a CORS-looking failure
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
 
 
 @router.post("/assignments/{assignment_id}/acknowledge")
@@ -247,7 +259,7 @@ def acknowledge_assignment(assignment_id: int, user=Depends(get_current_user)):
             .execute()
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
     if not res.data:
         raise HTTPException(status_code=404, detail="Assignment not found")
     return {"id": assignment_id, "status": "acknowledged"}
@@ -271,7 +283,7 @@ def declare_emergency(
             .execute()
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
     if not res.data:
         raise HTTPException(status_code=404, detail="Assignment not found")
     # TODO: notify admin/dispatch (insert into `notifications`; needs the type enum labels)
@@ -287,7 +299,7 @@ def _event_hours(b: dict) -> float:
         e = dt.time.fromisoformat(b["end_time"])
     except Exception:
         return 0.0
-    base = dt.date.today()
+    base = _today()
     start = dt.datetime.combine(base, s)
     end = dt.datetime.combine(base, e)
     if end < start:  # overnight event
@@ -338,7 +350,7 @@ def _booking_equipment(booking_id: int) -> list:
 @router.get("/overview")
 def get_overview(user=Depends(get_current_user)):
     staff_id = require_staff(user)
-    today = dt.date.today()
+    today = _today()
     today_s = today.isoformat()
 
     empty = {
@@ -436,13 +448,14 @@ def get_overview(user=Depends(get_current_user)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
 
 
 # ---------------------------------------------------------------
 # Staff equipment verification (the checklist in Staff Overview)
-# NOTE: this endpoint also sets checked_in_at itself, which bypasses
-# ALLOW_SELF_CHECKIN. Decide whether staff may check themselves in.
+# This only logs the equipment the staff member verified. Attendance
+# (checked_in_at) is set ONLY by the QR scanner (/check-in/verify),
+# so payroll can trust it.
 # ---------------------------------------------------------------
 @router.post("/assignments/{assignment_id}/check-in")
 def checkin(assignment_id: int, body: EquipmentCheckInBody, user=Depends(get_current_user)):
@@ -453,18 +466,12 @@ def checkin(assignment_id: int, body: EquipmentCheckInBody, user=Depends(get_cur
             supabase.table("staff_assignments")
             .select("id, checked_in_at")
             .eq("id", assignment_id)
-            .eq("staff_id", staff_id)  # can only check in to your own assignment
+            .eq("staff_id", staff_id)  # can only act on your own assignment
             .execute()
             .data
         )
         if not existing:
             raise HTTPException(status_code=404, detail="Assignment not found")
-        checked_in_at = existing[0].get("checked_in_at")
-        if not checked_in_at:  # keep the first arrival time
-            checked_in_at = now
-            supabase.table("staff_assignments").update(
-                {"checked_in_at": now, "checked_in_by": staff_id}
-            ).eq("id", assignment_id).execute()
 
         if body.equipment_ids:
             supabase.table("equipment_scan_logs").insert([
@@ -476,16 +483,16 @@ def checkin(assignment_id: int, body: EquipmentCheckInBody, user=Depends(get_cur
                 }
                 for eid in body.equipment_ids
             ]).execute()
-        return {"id": assignment_id, "checked_in_at": checked_in_at}
+        return {"id": assignment_id, "checked_in_at": existing[0].get("checked_in_at")}
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
 
 
 # ---------------------------------------------------------------
 # Check-in QR + scanning
-# Set CHECKIN_SECRET in your backend .env, e.g. generate one with:
+# Set CHECKIN_SECRET in your backend environment, e.g. generate one with:
 #   python -c "import secrets; print(secrets.token_urlsafe(32))"
 # ---------------------------------------------------------------
 def _checkin_secret() -> bytes:
@@ -572,7 +579,7 @@ def get_assignment_qr(assignment_id: int, user=Depends(get_current_user)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)
 
     token = make_checkin_token(a["id"], staff_id)
     start, end = _fmt_time_12h(b.get("start_time")), _fmt_time_12h(b.get("end_time"))
@@ -634,7 +641,7 @@ def check_in_verify(body: ScanBody, user=Depends(get_current_user)):
         people = supabase.table("users").select("id, name").in_("id", ids).execute().data
         names = {u["id"]: u["name"] for u in people}
 
-        is_today = str(b["event_date"]) == dt.datetime.now(PHT).date().isoformat()
+        is_today = str(b["event_date"]) == _today().isoformat()
         checked_in_at = a.get("checked_in_at")
         already = bool(checked_in_at)
 
@@ -667,4 +674,4 @@ def check_in_verify(body: ScanBody, user=Depends(get_current_user)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        raise _server_error(e)

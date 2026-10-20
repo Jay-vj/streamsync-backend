@@ -3,7 +3,9 @@ from app.dependencies.auth import get_current_user
 from app.config import supabase
 from pydantic import BaseModel
 from typing import Optional
-from datetime import datetime
+from datetime import date, datetime
+
+from app.utils.inventory import move_units
 
 router = APIRouter(prefix="/inventory-logs", tags=["inventory"])
 
@@ -14,13 +16,6 @@ VALID_ACTIONS = ("checked_out", "checked_in", "damaged", "lost")
 # spelling is different; the error message will show the exact accepted list.
 VALID_CONDITIONS = ("good", "minor_damage", "major_damage", "unusable")
 
-# How each scan action affects the equipment's own status field
-ACTION_TO_EQUIPMENT_STATUS = {
-    "checked_out": "in_use",
-    "checked_in": "available",
-    "damaged": "under_maintenance",
-    "lost": "retired",
-}
 
 
 def require_staff_or_admin(user: dict):
@@ -66,19 +61,29 @@ def scan_equipment(req: ScanRequest, user=Depends(get_current_user)):
     if not log_result.data:
         raise HTTPException(status_code=500, detail="Failed to create inventory log")
 
-    new_status = ACTION_TO_EQUIPMENT_STATUS.get(req.action)
-    if new_status:
-        supabase.table("equipment").update({"status": new_status}).eq("id", equipment_row["id"]).execute()
-
-    # FR-10 + FR-11 tie-in: a damage report via QR scan also creates a real
-    # maintenance log, so it shows up in the Maintenance module automatically.
+    # Quantity-based status: one scanned unit moves between the shelf and a bucket.
+    new_status = None
     if req.action == "damaged":
+        # Also creates a real maintenance log, so it shows up in the Maintenance module.
+        new_status = move_units(equipment_row["id"], to_field="under_repair_qty", qty=1)["status"]
         supabase.table("maintenance_logs").insert({
             "equipment_id": equipment_row["id"],
             "reported_by": user["user_id"],
             "issue_description": req.notes or f"Damage reported via QR scan (condition: {req.condition_after or 'unspecified'})",
+            "quantity": 1,
             "status": "reported",
             "reported_at": datetime.utcnow().isoformat(),
+        }).execute()
+    elif req.action == "lost":
+        new_status = move_units(equipment_row["id"], to_field="lost_qty", qty=1)["status"]
+        supabase.table("equipment_lost_logs").insert({
+            "equipment_id": equipment_row["id"],
+            "booking_id": req.booking_id,
+            "quantity": 1,
+            "lost_date": date.today().isoformat(),
+            "reported_by": user["user_id"],
+            "remarks": req.notes or "Reported lost via QR scan",
+            "status": "missing",
         }).execute()
 
     result = log_result.data[0]

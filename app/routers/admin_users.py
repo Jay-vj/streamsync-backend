@@ -90,7 +90,8 @@ def _admin_count() -> int:
 # ---------------------------------------------------------------- list
 
 @router.get("")
-def list_users(user=Depends(get_current_user)):
+def list_users(archived: bool = False, user=Depends(get_current_user)):
+    """Archived clients are hidden unless ?archived=true."""
     require_admin(user)
 
     rows = _run(
@@ -110,10 +111,22 @@ def list_users(user=Depends(get_current_user)):
         if cid:
             booking_counts[cid] = booking_counts.get(cid, 0) + 1
 
+    # Client policy standing (cancellations / blacklist / archive).
+    policy = {
+        c["id"]: c
+        for c in _run(
+            supabase.table("clients").select("id, cancellation_count, is_blacklisted, blacklist_reason, is_archived"),
+            "Load client policy",
+        )
+    }
+
     out = []
     for u in rows:
         role = str(u.get("role") or "client").lower()
         info = auth_info.get(str(u["id"]), {})
+        p = policy.get(u["id"], {})
+        if bool(p.get("is_archived")) != archived:
+            continue
         out.append({
             "id": u["id"],
             "name": u.get("name") or (u.get("email") or "User").split("@")[0],
@@ -125,8 +138,62 @@ def list_users(user=Depends(get_current_user)):
             "lastLoginAt": info.get("last_login"),
             "bookings": booking_counts.get(u["id"], 0) if role == "client" else None,
             "isSelf": str(u["id"]) == str(user.get("user_id")),
+            "cancellations": int(p.get("cancellation_count") or 0) if role == "client" else None,
+            "blacklisted": bool(p.get("is_blacklisted")),
+            "blacklistReason": p.get("blacklist_reason"),
+            "archived": bool(p.get("is_archived")),
         })
     return out
+
+
+# ---------------------------------------------------------------- client policy
+
+class ArchiveBody(BaseModel):
+    archived: bool = True
+
+
+@router.patch("/{user_id}/archive")
+def archive_client(user_id: str, body: ArchiveBody, user=Depends(get_current_user)):
+    """Clients are never deleted: archiving hides them from the active list and
+    blocks new bookings, but keeps their bookings, payments and logs."""
+    require_admin(user)
+    rows = _run(supabase.table("clients").select("id").eq("id", user_id), "Load client")
+    if not rows:
+        raise HTTPException(status_code=404, detail="Only client accounts can be archived")
+    if body.archived:
+        active = _run(
+            supabase.table("bookings").select("id").eq("client_id", user_id).in_("status", ["pending", "approved"]),
+            "Check active bookings",
+        )
+        if active:
+            raise HTTPException(status_code=409, detail="This client still has pending or approved bookings")
+    _run(
+        supabase.table("clients").update({
+            "is_archived": body.archived,
+            "archived_at": dt.datetime.now(dt.timezone.utc).isoformat() if body.archived else None,
+        }).eq("id", user_id),
+        "Archive client",
+    )
+    return {"updated": True, "archived": body.archived}
+
+
+@router.post("/{user_id}/unblacklist")
+def unblacklist_client(user_id: str, user=Depends(get_current_user)):
+    """Admin review: lift the blacklist and reset the cancellation counter.
+    The Cancellation Logs keep every past cancellation."""
+    require_admin(user)
+    res = _run(
+        supabase.table("clients").update({
+            "is_blacklisted": False,
+            "blacklisted_at": None,
+            "blacklist_reason": None,
+            "cancellation_count": 0,
+        }).eq("id", user_id),
+        "Lift blacklist",
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Client not found")
+    return {"updated": True}
 
 
 # ---------------------------------------------------------------- update

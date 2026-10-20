@@ -1,16 +1,32 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
+from fastapi.responses import Response
 from app.dependencies.auth import get_current_user
 from app.config import supabase
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
-from datetime import datetime
-from app.services.booking_notification import send_approval_email
+from datetime import datetime, timedelta, timezone
+from app.services.booking_notification import send_approval_email, booking_contract_data
+from app.services.distance import DistanceError, transport_fee, venue_distance
+from app.services.pdf_services import build_booking_pdf
 from app.utils.booking_lifecycle import (
     payment_deadline,
     format_deadline_pht,
     finalize_confirmed_booking,
     maybe_expire_unpaid_bookings,
+    record_cancellation,
+    client_block_reason,
+    compute_refund,
+    verified_paid,
+    CANCELLATION_LIMIT,
 )
+from app.utils.inventory import booking_equipment_warnings, usable_capacity
+
+PHT = timezone(timedelta(hours=8))
+
+
+def today_pht() -> str:
+    """Today's date in the Philippines (the server itself runs on UTC)."""
+    return datetime.now(PHT).date().isoformat()
 
 router = APIRouter(prefix="/bookings", tags=["bookings"])
 
@@ -66,12 +82,12 @@ DAILY_RATE_CARD = {
 }
 
 
-def compute_quote(requested_items: List[str]) -> float:
-    """Sum daily rates for requested packages. Individual (non-package) items aren't priced yet."""
-    total = 0
-    for item in requested_items:
-        total += DAILY_RATE_CARD.get(item, 0)
-    return total
+def compute_quote(requested_items: List[str], distance_km: Optional[float] = None) -> dict:
+    """Daily package rates + a transport fee from the office-to-venue distance.
+    Individual (non-package) items aren't priced yet."""
+    equipment_total = sum(DAILY_RATE_CARD.get(item, 0) for item in requested_items)
+    fee = transport_fee(distance_km)
+    return {"equipment": float(equipment_total), "transport_fee": fee, "subtotal": float(equipment_total) + fee}
 
 
 class BookingCreate(BaseModel):
@@ -87,6 +103,7 @@ class BookingCreate(BaseModel):
     services: Optional[List[str]] = []
     equipment: List[str] = []
     status: str
+    distance_km: Optional[float] = Field(None, ge=0, le=2000)   # from the map lookup on the form
 
 
 def resolve_equipment_names(requested: List[str]) -> List[str]:
@@ -166,11 +183,12 @@ def find_equipment_conflicts(
 
     equip_result = (
         supabase.table("equipment")
-        .select("id, name, total_quantity")
+        .select("id, name, total_quantity, damaged_qty, under_repair_qty, lost_qty")
         .in_("name", equipment_names)
         .execute()
     )
-    equipment_lookup = {row["name"]: (row["id"], row["total_quantity"]) for row in equip_result.data}
+    # Damaged / under-repair / lost units can't be promised to anyone.
+    equipment_lookup = {row["name"]: (row["id"], usable_capacity(row)) for row in equip_result.data}
 
     if not equipment_lookup:
         return []
@@ -206,6 +224,7 @@ def find_equipment_conflicts(
                 "equipment": name,
                 "requested_window": f"{start_time}-{end_time}",
                 "available_left": max(0, total_qty - already_booked),
+                "reason": "unavailable" if total_qty == 0 else "fully_booked",
             })
 
     return conflicts
@@ -241,6 +260,21 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
     if booking.status not in STATUS_MAP:
         raise HTTPException(status_code=400, detail="Invalid status")
 
+    # Past dates: the form blocks them too, but the browser check can be bypassed.
+    try:
+        start = datetime.fromisoformat(booking.start_date[:10]).date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid event date")
+    if start.isoformat() < today_pht():
+        raise HTTPException(status_code=400, detail="The event date can't be in the past")
+    if booking.end_date:
+        try:
+            end = datetime.fromisoformat(booking.end_date[:10]).date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid end date")
+        if end < start:
+            raise HTTPException(status_code=400, detail="The end date can't be before the start date")
+
     mapped_event_type = EVENT_TYPE_MAP.get(booking.event_type, "other")
     mapped_status = STATUS_MAP[booking.status]
 
@@ -248,6 +282,11 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
     maybe_expire_unpaid_bookings()
 
     ensure_user_and_client_rows(user)
+
+    # Client policy: blacklisted (3 cancellations) or archived clients can't book.
+    blocked = client_block_reason(user["user_id"])
+    if blocked:
+        raise HTTPException(status_code=403, detail=blocked)
 
     # FR-07 Loyalty Discount Engine: check the client's current standing.
     # clients.loyalty_discount_pct is updated separately when a booking gets
@@ -264,9 +303,9 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
 
     # FR-06 Automated Billing & Payment: compute the quote before insert,
     # applying the loyalty discount (if any) from the check above.
-    quote_total = compute_quote(booking.equipment)
-    if loyalty_pct > 0:
-        quote_total = quote_total * (1 - loyalty_pct / 100)
+    quote = compute_quote(booking.equipment, booking.distance_km)
+    discount = round(quote["subtotal"] * loyalty_pct / 100, 2) if loyalty_pct > 0 else 0.0
+    quote_total = quote["subtotal"] - discount
 
     candidate_names = resolve_equipment_names(booking.equipment)
 
@@ -290,6 +329,13 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
     conflicts = find_equipment_conflicts(
         list(equipment_lookup.keys()), booking.start_date, booking.start_time, booking.end_time
     )
+    unavailable = [c["equipment"] for c in conflicts if c.get("reason") == "unavailable"]
+    if unavailable:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Currently unavailable (damaged, under repair or lost): {', '.join(unavailable)}. "
+                   f"Please remove these items or choose alternatives.",
+        )
     if conflicts:
         conflict_names = ", ".join(c["equipment"] for c in conflicts)
         raise HTTPException(
@@ -323,7 +369,11 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
         "end_time": _normalize_time(booking.end_time),
         "venue": booking.venue,
         "notes": combined_notes,
+        "subtotal": quote["subtotal"],
+        "discount_applied": discount,
         "total_amount": quote_total,
+        "distance_km": booking.distance_km,
+        "transport_fee": quote["transport_fee"],
         "created_at": datetime.utcnow().isoformat(),
         "updated_at": datetime.utcnow().isoformat(),
     }).execute()
@@ -349,6 +399,8 @@ def get_my_bookings(user=Depends(get_current_user)):
         supabase.table("bookings")
         .select("*, booking_equipment(quantity, equipment(name))")
         .eq("client_id", user["user_id"])
+        .eq("is_archived", False)
+        .order("created_at", desc=True)
         .execute()
     )
     return result.data
@@ -377,18 +429,37 @@ def get_my_loyalty_status(user=Depends(get_current_user)):
     }
 
 
-@router.get("/")
-def get_all_bookings(user=Depends(get_current_user)):
-    if user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required")
-    result = (
-        supabase.table("bookings")
-        .select("*, booking_equipment(quantity, equipment(name))")
-        .order("created_at", desc=True)
+@router.get("/policy/me")
+def get_my_policy_status(user=Depends(get_current_user)):
+    """Client policy standing: cancellations so far and whether new bookings are blocked."""
+    rows = (
+        supabase.table("clients")
+        .select("cancellation_count, is_blacklisted")
+        .eq("id", user["user_id"])
         .execute()
+        .data
     )
-    bookings = result.data
+    c = rows[0] if rows else {}
+    count = int(c.get("cancellation_count") or 0)
+    return {
+        "cancellation_count": count,
+        "cancellation_limit": CANCELLATION_LIMIT,
+        "is_blacklisted": bool(c.get("is_blacklisted")),
+        "cancellations_left": max(0, CANCELLATION_LIMIT - count),
+        "message": client_block_reason(user["user_id"]),
+    }
 
+
+@router.get("/distance")
+def get_venue_distance(address: str = Query(..., min_length=5), user=Depends(get_current_user)):
+    """Road distance (km) from the office to the venue + the transport fee it adds to the quote."""
+    try:
+        return venue_distance(address)
+    except DistanceError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+def _attach_client_names(bookings: list) -> list:
     # bookings.client_id -> users.id isn't a direct FK (it goes through
     # clients), so look up names/emails separately and merge them in.
     client_ids = list({b["client_id"] for b in bookings if b.get("client_id")})
@@ -396,26 +467,283 @@ def get_all_bookings(user=Depends(get_current_user)):
     if client_ids:
         users_result = supabase.table("users").select("id, name, email").in_("id", client_ids).execute()
         users_by_id = {u["id"]: u for u in users_result.data}
-
     for b in bookings:
         client = users_by_id.get(b.get("client_id"))
         b["client_name"] = client["name"] if client else "Unknown"
         b["client_email"] = client["email"] if client else ""
-
     return bookings
 
+
+@router.get("/")
+def get_all_bookings(
+    limit: Optional[int] = Query(None, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    status: Optional[str] = None,
+    archived: bool = False,
+    user=Depends(get_current_user),
+):
+    """
+    Admin list. Archived bookings are hidden unless ?archived=true.
+    Without `limit`: the full list (the calendars use this).
+    With `limit` / `offset`: one page -> {items, total, limit, offset, counts}.
+    """
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    select = "*, booking_equipment(quantity, equipment(name))"
+    if limit is None:
+        result = (
+            supabase.table("bookings")
+            .select(select)
+            .eq("is_archived", archived)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return _attach_client_names(result.data)
+
+    q = supabase.table("bookings").select(select, count="exact").eq("is_archived", archived)
+    if status and status != "all":
+        statuses = [x.strip() for x in status.split(",") if x.strip()]
+        q = q.in_("status", statuses)
+    res = q.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+
+    # Status counts for the summary cards (all bookings, not just this page).
+    all_status = (
+        supabase.table("bookings").select("status").eq("is_archived", archived).execute().data or []
+    )
+    counts: dict = {}
+    for r in all_status:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+
+    return {
+        "items": _attach_client_names(res.data or []),
+        "total": res.count or 0,
+        "limit": limit,
+        "offset": offset,
+        "counts": counts,
+    }
+
+
+# ---------------------------------------------------------------- cancellation logs
+
+def _require_admin(user: dict) -> None:
+    if (user.get("role") or "").lower() != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
+@router.get("/cancellations")
+def list_cancellations(user=Depends(get_current_user)):
+    """Cancellation Logs tab: every cancellation with its refund and policy count."""
+    _require_admin(user)
+    rows = (
+        supabase.table("booking_cancellations")
+        .select("*, bookings(event_name, event_date)")
+        .order("cancelled_at", desc=True)
+        .execute()
+        .data
+        or []
+    )
+    ids = list({r["client_id"] for r in rows if r.get("client_id")} | {r["cancelled_by"] for r in rows if r.get("cancelled_by")})
+    users = {}
+    if ids:
+        users = {u["id"]: u for u in supabase.table("users").select("id, name, email").in_("id", ids).execute().data}
+    counts = {}
+    cids = list({r["client_id"] for r in rows if r.get("client_id")})
+    if cids:
+        counts = {
+            c["id"]: c
+            for c in supabase.table("clients").select("id, cancellation_count, is_blacklisted").in_("id", cids).execute().data
+        }
+    out = []
+    for r in rows:
+        client = users.get(r.get("client_id")) or {}
+        by = users.get(r.get("cancelled_by")) or {}
+        standing = counts.get(r.get("client_id")) or {}
+        out.append({
+            **r,
+            "event_name": (r.get("bookings") or {}).get("event_name"),
+            "client_name": client.get("name") or "Unknown",
+            "client_email": client.get("email") or "",
+            "cancelled_by_name": by.get("name") or ("System" if r["source"] == "auto_no_downpayment" else None),
+            "client_cancellation_count": standing.get("cancellation_count", 0),
+            "client_blacklisted": bool(standing.get("is_blacklisted")),
+        })
+    return {"items": out, "cancellation_limit": CANCELLATION_LIMIT}
+
+
+class RefundUpdate(BaseModel):
+    refund_status: str   # "pending" | "processed"
+
+
+@router.patch("/cancellations/{cancellation_id}/refund")
+def update_refund(cancellation_id: int, body: RefundUpdate, user=Depends(get_current_user)):
+    _require_admin(user)
+    if body.refund_status not in ("pending", "processed"):
+        raise HTTPException(status_code=400, detail="refund_status must be 'pending' or 'processed'")
+    update = {
+        "refund_status": body.refund_status,
+        "refund_processed_at": datetime.utcnow().isoformat() if body.refund_status == "processed" else None,
+    }
+    res = supabase.table("booking_cancellations").update(update).eq("id", cancellation_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Cancellation not found")
+    return res.data[0]
+
+
+# ---------------------------------------------------------------- client cancels
+
+class CancelBody(BaseModel):
+    reason: str = ""
+
+
+CANCELLABLE = ("pending", "approved")
+
+
+def _cancel(booking: dict, *, reason: str, source: str, by: str, counts: bool) -> dict:
+    now = datetime.utcnow().isoformat()
+    notes = booking.get("notes") or ""
+    tag = f"[CANCELLED by {source}: {reason or 'no reason given'}]"
+    res = (
+        supabase.table("bookings")
+        .update({
+            "status": "cancelled",
+            "cancelled_at": now,
+            "cancellation_reason": reason or None,
+            "updated_at": now,
+            "notes": f"{notes} | {tag}" if notes else tag,
+        })
+        .eq("id", booking["id"])
+        .in_("status", list(CANCELLABLE))      # guards against a double cancel
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=409, detail="This booking can no longer be cancelled")
+    policy = record_cancellation(booking, source=source, reason=reason, cancelled_by=by, counts=counts)
+    return {"booking": res.data[0], **policy}
+
+
+@router.get("/{booking_id}/cancel-preview")
+def cancel_preview(booking_id: int, user=Depends(get_current_user)):
+    """What cancelling would mean for this client: refund and policy count, before they confirm."""
+    rows = supabase.table("bookings").select("*").eq("id", booking_id).execute().data
+    if not rows or (rows[0]["client_id"] != user["user_id"] and user.get("role") != "admin"):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    b = rows[0]
+    refund = compute_refund(verified_paid(b["id"]), b.get("event_date"), datetime.utcnow())
+    c = supabase.table("clients").select("cancellation_count").eq("id", b["client_id"]).execute().data
+    count = int((c[0].get("cancellation_count") if c else 0) or 0)
+    return {
+        **refund,
+        "cancellation_count": count,
+        "count_after": count + 1,
+        "cancellation_limit": CANCELLATION_LIMIT,
+        "will_blacklist": count + 1 >= CANCELLATION_LIMIT,
+    }
+
+
+@router.post("/{booking_id}/cancel")
+def client_cancel_booking(booking_id: int, body: CancelBody, user=Depends(get_current_user)):
+    """The client cancels their own booking. It is logged and counts toward the 3-cancellation limit."""
+    rows = supabase.table("bookings").select("*").eq("id", booking_id).execute().data
+    if not rows or rows[0]["client_id"] != user["user_id"]:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    b = rows[0]
+    if b["status"] not in CANCELLABLE:
+        raise HTTPException(status_code=409, detail="Only pending or approved bookings can be cancelled")
+    if not body.reason.strip():
+        raise HTTPException(status_code=400, detail="Please give a reason for cancelling")
+    out = _cancel(b, reason=body.reason.strip(), source="client", by=user["user_id"], counts=True)
+    left = max(0, CANCELLATION_LIMIT - (out.get("cancellation_count") or 0))
+    out["message"] = (
+        "Booking cancelled. Your account has reached the cancellation limit, so new bookings are on hold."
+        if out.get("blacklisted")
+        else f"Booking cancelled. You have {left} cancellation(s) left before new bookings are blocked."
+    )
+    return out
+
+
+# ---------------------------------------------------------------- archive (replaces delete)
+
+class ArchiveBody(BaseModel):
+    archived: bool = True
+
+
+@router.patch("/{booking_id}/archive")
+def archive_booking(booking_id: int, body: ArchiveBody, user=Depends(get_current_user)):
+    """Bookings are never deleted: archiving hides them from the active lists but keeps the record."""
+    _require_admin(user)
+    rows = supabase.table("bookings").select("id, status").eq("id", booking_id).execute().data
+    if not rows:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if body.archived and rows[0]["status"] in ("pending", "approved"):
+        raise HTTPException(status_code=409, detail="Finish, decline or cancel the booking before archiving it")
+    res = (
+        supabase.table("bookings")
+        .update({"is_archived": body.archived, "archived_at": datetime.utcnow().isoformat() if body.archived else None})
+        .eq("id", booking_id)
+        .execute()
+    )
+    return res.data[0] if res.data else {}
+
+
+# ---------------------------------------------------------------- receipt / contract PDF
+
+@router.get("/{booking_id}/contract")
+def download_contract(booking_id: int, user=Depends(get_current_user)):
+    """The receipt-as-contract PDF (client: own bookings only; admin: any)."""
+    rows = supabase.table("bookings").select("*").eq("id", booking_id).execute().data
+    if not rows:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    b = rows[0]
+    if b["client_id"] != user["user_id"] and (user.get("role") or "").lower() != "admin":
+        raise HTTPException(status_code=404, detail="Booking not found")
+    deadline = None
+    if b.get("payment_due_at") and b["status"] == "approved":
+        try:
+            deadline = format_deadline_pht(datetime.fromisoformat(str(b["payment_due_at"]).replace("Z", "")[:19]))
+        except ValueError:
+            deadline = None
+    pdf = build_booking_pdf(booking_contract_data(b, deadline_text=deadline))
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="StreamSync-Contract-BK-{booking_id}.pdf"'},
+    )
+
+
+# ---------------------------------------------------------------- admin status changes
 
 @router.patch("/{booking_id}")
 def update_booking_status(
     booking_id: int,
     background_tasks: BackgroundTasks,
     status: str,
+    reason: Optional[str] = None,
+    client_requested: bool = False,
     user=Depends(get_current_user),
 ):
+    """
+    Admin approves / declines / completes / cancels.
+    Cancelling here is logged in Cancellation Logs; it counts toward the client's
+    limit only with ?client_requested=true (e.g. the client asked by phone).
+    """
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     if status not in ("approved", "declined", "completed", "cancelled"):
         raise HTTPException(status_code=400, detail="Invalid status")
+
+    if status == "cancelled":
+        rows = supabase.table("bookings").select("*").eq("id", booking_id).execute().data
+        if not rows:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        out = _cancel(
+            rows[0],
+            reason=(reason or "").strip() or "Cancelled by admin",
+            source="admin",
+            by=user["user_id"],
+            counts=client_requested,
+        )
+        return {**out["booking"], "cancellation_count": out.get("cancellation_count"), "blacklisted": out.get("blacklisted")}
 
     now_iso = datetime.utcnow().isoformat()
     update_data = {"status": status, "updated_at": now_iso}
@@ -435,6 +763,13 @@ def update_booking_status(
     updated_booking = result.data[0]
 
     if status == "approved":
+        # Warn (not block) when the booking uses units that became unavailable after it was made.
+        try:
+            updated_booking["equipment_warnings"] = booking_equipment_warnings(booking_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"[bookings] equipment warning check failed: {e}")
+            updated_booking["equipment_warnings"] = []
+
         client_id = updated_booking.get("client_id")
 
         # A booking is only CONFIRMED once it is approved AND its downpayment is verified.
@@ -442,7 +777,7 @@ def update_booking_status(
         # approving, this confirms it now; otherwise it stays "approved, awaiting payment".
         confirmed = finalize_confirmed_booking(booking_id)
 
-        # FR-08 Automated Email Notifications (with the booking details PDF attached)
+        # FR-08 Automated Email Notifications (with the booking contract PDF attached)
         if client_id:
             user_row = supabase.table("users").select("email, name").eq("id", client_id).execute()
             if user_row.data and user_row.data[0].get("email"):
@@ -457,7 +792,7 @@ def update_booking_status(
                         f"<p>Hi {name},</p>"
                         f"<p>Your booking for <strong>{event_name}</strong> on {event_date} has been "
                         f"approved and your downpayment is verified. You're all set!</p>"
-                        f"<p>Your booking details are attached as a PDF.</p>"
+                        f"<p>Your booking contract is attached as a PDF.</p>"
                     )
                 else:
                     subject = f"Your booking for '{event_name}' is approved — downpayment due"
@@ -468,14 +803,13 @@ def update_booking_status(
                         f"<p>To confirm it, please pay the 50% downpayment and upload your proof from "
                         f"<strong>Billing &amp; Payments</strong> by "
                         f"<strong>{deadline_text}</strong>.</p>"
-                        f"<p>If we don't receive the downpayment by then, the booking will be released "
-                        f"and the equipment made available to other clients.</p>"
-                        f"<p>Your booking details are attached as a PDF.</p>"
+                        f"<p>If we don't receive the downpayment by then, the booking will be released, "
+                        f"the equipment made available to other clients, and the cancellation recorded "
+                        f"on your account.</p>"
+                        f"<p>Your booking contract is attached as a PDF.</p>"
                     )
 
                 # Runs after the response is sent, so the admin's click stays fast.
-                # send_approval_email builds the PDF, emails it via Gmail, and falls
-                # back to the plain email if the PDF/Gmail step fails.
                 background_tasks.add_task(
                     send_approval_email,
                     user_row.data[0]["email"], subject, html,

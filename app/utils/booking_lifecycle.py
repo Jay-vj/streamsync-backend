@@ -18,6 +18,21 @@ from app.config import supabase
 from app.utils.email import send_email
 
 PAYMENT_WINDOW_HOURS = 48
+
+# ---- Client policy (revision 4) -------------------------------------------
+# At this many cancellations the client is blacklisted and can't book again.
+CANCELLATION_LIMIT = 3
+# A booking auto-cancelled for a missed downpayment counts toward the limit.
+# Set to False if the adviser/client decides a missed payment shouldn't count.
+COUNT_MISSED_DOWNPAYMENT = True
+# An admin cancelling a booking (e.g. on the client's request by phone) counts
+# only when the admin ticks "client requested" in the request.
+# Refund of the VERIFIED amount paid, by days before the event (Register page policy).
+REFUND_RULES = (
+    (30, 0.95, "30+ days before the event: full refund less 5% processing fee"),
+    (15, 0.50, "15-29 days before the event: 50% of the downpayment refunded"),
+    (0, 0.00, "Less than 15 days before the event: non-refundable"),
+)
 CONFIRMED_STATUSES = ("approved", "ongoing", "completed")
 
 _EXPIRY_CHECK_INTERVAL_SECONDS = 60
@@ -114,7 +129,7 @@ def expire_unpaid_bookings() -> int:
 
     candidates = (
         supabase.table("bookings")
-        .select("id, client_id, event_name, event_date, notes")
+        .select("id, client_id, event_name, event_date, notes, total_amount")
         .eq("status", "approved")
         .lt("payment_due_at", now)
         .execute()
@@ -144,7 +159,13 @@ def expire_unpaid_bookings() -> int:
         # .eq("status", "approved") guards against a race with an admin action.
         res = (
             supabase.table("bookings")
-            .update({"status": "cancelled", "notes": notes, "updated_at": now})
+            .update({
+                "status": "cancelled",
+                "notes": notes,
+                "updated_at": now,
+                "cancelled_at": now,
+                "cancellation_reason": "No downpayment received within 48 hours of approval",
+            })
             .eq("id", b["id"])
             .eq("status", "approved")
             .execute()
@@ -153,6 +174,16 @@ def expire_unpaid_bookings() -> int:
             continue
 
         released += 1
+        try:
+            record_cancellation(
+                b,
+                source="auto_no_downpayment",
+                reason="No downpayment received within 48 hours of approval",
+                cancelled_by=None,
+                counts=COUNT_MISSED_DOWNPAYMENT,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[lifecycle] could not log auto-cancellation for booking {b['id']}: {e}")
         _email_released(b)
 
     return released
@@ -197,3 +228,140 @@ def _email_released(booking: dict) -> None:
         )
     except Exception as e:
         print(f"[lifecycle] release email failed: {e}")
+
+# ---------------------------------------------------------------- cancellations & blacklist
+
+def _verified_paid(booking_id: int) -> float:
+    rows = (
+        supabase.table("payments")
+        .select("amount_paid, proof_status, status")
+        .eq("booking_id", booking_id)
+        .execute()
+        .data
+        or []
+    )
+    return sum(
+        float(r.get("amount_paid") or 0)
+        for r in rows
+        if r.get("proof_status") == "verified" or str(r.get("status") or "").lower() in ("paid", "verified")
+    )
+
+
+verified_paid = _verified_paid
+
+
+def compute_refund(amount_paid: float, event_date: Optional[str], cancelled_at: datetime) -> dict:
+    """Refund owed under the cancellation policy, from the verified amount paid."""
+    days = None
+    try:
+        days = (datetime.fromisoformat(str(event_date)[:10]).date() - (cancelled_at + timedelta(hours=8)).date()).days
+    except (TypeError, ValueError):
+        pass
+    if amount_paid <= 0:
+        return {"days_before_event": days, "refund_amount": 0.0, "refund_status": "not_applicable",
+                "rule": "Nothing was paid, so nothing is refunded"}
+    if days is None:
+        return {"days_before_event": None, "refund_amount": 0.0, "refund_status": "pending",
+                "rule": "Event date unknown - check manually"}
+    for min_days, share, rule in REFUND_RULES:
+        if days >= min_days:
+            amount = round(amount_paid * share, 2)
+            return {"days_before_event": days, "refund_amount": amount,
+                    "refund_status": "pending" if amount > 0 else "not_applicable", "rule": rule}
+    return {"days_before_event": days, "refund_amount": 0.0, "refund_status": "not_applicable",
+            "rule": REFUND_RULES[-1][2]}
+
+
+def record_cancellation(booking: dict, *, source: str, reason: Optional[str],
+                        cancelled_by: Optional[str], counts: bool) -> dict:
+    """
+    Write the Cancellation Logs row and apply the client policy:
+    each counted cancellation adds 1 to clients.cancellation_count, and at
+    CANCELLATION_LIMIT the client is blacklisted (new bookings are blocked).
+    Returns {"cancellation": row, "cancellation_count": n, "blacklisted": bool}.
+    """
+    now = datetime.utcnow()
+    paid = _verified_paid(booking["id"])
+    refund = compute_refund(paid, booking.get("event_date"), now)
+
+    row = {
+        "booking_id": booking["id"],
+        "client_id": booking.get("client_id"),
+        "source": source,
+        "reason": (reason or "").strip() or None,
+        "cancelled_by": cancelled_by,
+        "cancelled_at": now.isoformat(),
+        "event_date": str(booking.get("event_date"))[:10] if booking.get("event_date") else None,
+        "days_before_event": refund["days_before_event"],
+        "total_amount": float(booking.get("total_amount") or 0),
+        "amount_paid": paid,
+        "refund_amount": refund["refund_amount"],
+        "refund_status": refund["refund_status"],
+        "counts_toward_policy": bool(counts),
+    }
+    saved = supabase.table("booking_cancellations").insert(row).execute().data
+    result = {"cancellation": saved[0] if saved else row, "cancellation_count": None, "blacklisted": False}
+
+    client_id = booking.get("client_id")
+    if counts and client_id:
+        crow = supabase.table("clients").select("cancellation_count, is_blacklisted").eq("id", client_id).execute().data
+        current = int((crow[0].get("cancellation_count") if crow else 0) or 0)
+        new_count = current + 1
+        update = {"cancellation_count": new_count}
+        newly_blacklisted = False
+        if new_count >= CANCELLATION_LIMIT and not (crow and crow[0].get("is_blacklisted")):
+            update.update({
+                "is_blacklisted": True,
+                "blacklisted_at": now.isoformat(),
+                "blacklist_reason": f"Reached {CANCELLATION_LIMIT} cancellations",
+            })
+            newly_blacklisted = True
+        supabase.table("clients").update(update).eq("id", client_id).execute()
+        result["cancellation_count"] = new_count
+        result["blacklisted"] = new_count >= CANCELLATION_LIMIT
+        if newly_blacklisted:
+            _email_blacklisted(client_id)
+    return result
+
+
+def client_block_reason(client_id: str) -> Optional[str]:
+    """A clear message when this client may not book, else None."""
+    rows = (
+        supabase.table("clients")
+        .select("is_blacklisted, cancellation_count, is_archived")
+        .eq("id", client_id)
+        .execute()
+        .data
+    )
+    if not rows:
+        return None
+    c = rows[0]
+    if c.get("is_blacklisted"):
+        return (
+            f"Your account can't make new bookings because it has reached {CANCELLATION_LIMIT} "
+            f"cancellations (including bookings released for a missed downpayment). "
+            f"Please contact Livestream Manila at deiriogeneth@gmail.com or 09655783971 to review your account."
+        )
+    if c.get("is_archived"):
+        return "This account is archived. Please contact Livestream Manila to reactivate it."
+    return None
+
+
+def _email_blacklisted(client_id: str) -> None:
+    try:
+        user = supabase.table("users").select("email, name").eq("id", client_id).execute()
+        if not user.data or not user.data[0].get("email"):
+            return
+        name = user.data[0].get("name", "there")
+        send_email(
+            to=user.data[0]["email"],
+            subject="Your StreamSync account can no longer make bookings",
+            html=(
+                f"<p>Hi {name},</p>"
+                f"<p>Your account has reached {CANCELLATION_LIMIT} cancellations, so under our client policy "
+                f"new bookings are on hold.</p>"
+                f"<p>If you think this is a mistake, reply to this email or call 09655783971.</p>"
+            ),
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[lifecycle] blacklist email failed: {e}")

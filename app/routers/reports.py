@@ -1,0 +1,605 @@
+"""
+Admin reports (revision 5). One endpoint per report, each filterable by period:
+
+  GET /reports/{report}?period=quarterly&year=2026&quarter=3
+  GET /reports/{report}?period=yearly&year=2025
+  GET /reports/{report}?period=current_year
+  GET /reports/{report}?period=custom&start=2026-01-01&end=2026-06-30
+
+  GET /reports/{report}/export?format=pdf|xlsx|csv&<same period params>
+
+Reports: sales-billing, equipment-condition, frequently-damaged,
+         most-demanded, busiest-months
+"""
+import calendar
+import csv
+import io
+import datetime as dt
+from typing import Callable, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+
+from app.config import supabase
+from app.dependencies.auth import get_current_user
+from app.utils.inventory import FREQUENT_DAMAGE_THRESHOLD, availability_info
+
+router = APIRouter(prefix="/reports", tags=["reports"])
+
+PHT = dt.timezone(dt.timedelta(hours=8))
+NOT_A_SALE = {"pending", "declined", "cancelled", "canceled", "rejected", "expired"}
+CANCELLED = {"cancelled", "canceled"}
+
+
+# ---------------------------------------------------------------- helpers
+
+def _require_admin(user: dict) -> None:
+    if (user.get("role") or "").lower() != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
+def _today() -> dt.date:
+    return dt.datetime.now(PHT).date()
+
+
+def _fetch(table: str, columns: str, apply: Optional[Callable] = None) -> List[dict]:
+    """All rows (Supabase returns at most 1000 per request, so page through)."""
+    out: List[dict] = []
+    start = 0
+    while True:
+        q = supabase.table(table).select(columns)
+        if apply:
+            q = apply(q)
+        batch = q.range(start, start + 999).execute().data or []
+        out.extend(batch)
+        if len(batch) < 1000:
+            return out
+        start += 1000
+
+
+def _period(period: str, year: Optional[int], quarter: Optional[int],
+            start: Optional[dt.date], end: Optional[dt.date]) -> tuple:
+    """(start_date, end_date_inclusive, label)"""
+    today = _today()
+    year = year or today.year
+    if period == "quarterly":
+        q = quarter or (today.month - 1) // 3 + 1
+        if q not in (1, 2, 3, 4):
+            raise HTTPException(status_code=400, detail="quarter must be 1-4")
+        s = dt.date(year, 3 * (q - 1) + 1, 1)
+        last_month = 3 * q
+        e = dt.date(year, last_month, calendar.monthrange(year, last_month)[1])
+        return s, e, f"Q{q} {year} ({s:%b %d} - {e:%b %d, %Y})"
+    if period == "yearly":
+        return dt.date(year, 1, 1), dt.date(year, 12, 31), f"Year {year}"
+    if period == "current_year":
+        return dt.date(today.year, 1, 1), today, f"{today.year} to date (Jan 01 - {today:%b %d, %Y})"
+    if period == "custom":
+        if not start or not end:
+            raise HTTPException(status_code=400, detail="A custom range needs start and end dates")
+        if end < start:
+            raise HTTPException(status_code=400, detail="The end date is before the start date")
+        return start, end, f"{start:%b %d, %Y} - {end:%b %d, %Y}"
+    raise HTTPException(status_code=400, detail="period must be quarterly, yearly, current_year or custom")
+
+
+def _in_range(value, s: dt.date, e: dt.date) -> bool:
+    if not value:
+        return False
+    d = str(value)[:10]
+    return s.isoformat() <= d <= e.isoformat()
+
+
+def _ts_range(s: dt.date, e: dt.date) -> tuple:
+    """ISO timestamps covering whole Philippine days s..e."""
+    start = dt.datetime.combine(s, dt.time.min, tzinfo=PHT)
+    end = dt.datetime.combine(e + dt.timedelta(days=1), dt.time.min, tzinfo=PHT)
+    return start.isoformat(), end.isoformat()
+
+
+def _paid_state(p: dict) -> bool:
+    return p.get("proof_status") == "verified" or str(p.get("status") or "").lower() in ("paid", "verified")
+
+
+def _names(ids) -> Dict[str, str]:
+    ids = [i for i in {*ids} if i]
+    if not ids:
+        return {}
+    rows = supabase.table("users").select("id, name").in_("id", ids).execute().data or []
+    return {u["id"]: u.get("name") or "Unknown" for u in rows}
+
+
+def _equipment() -> List[dict]:
+    return _fetch(
+        "equipment",
+        "id, name, total_quantity, available_quantity, damaged_qty, under_repair_qty, lost_qty, "
+        "last_maintained_at, equipment_categories(name)",
+    )
+
+
+def _report(title: str, label: str, columns: list, rows: list, summary: list, notes: str = "") -> dict:
+    return {"title": title, "period_label": label, "columns": columns, "rows": rows,
+            "summary": summary, "notes": notes, "generated_at": dt.datetime.now(PHT).strftime("%Y-%m-%d %H:%M PHT")}
+
+
+def C(key, label, kind="text"):
+    return {"key": key, "label": label, "type": kind}
+
+
+# ---------------------------------------------------------------- the reports
+
+def sales_billing(s: dt.date, e: dt.date, label: str) -> dict:
+    """Every billable booking whose event falls in the period, with what was collected."""
+    bookings = [
+        b for b in _fetch("bookings", "id, client_id, event_name, event_date, status, total_amount, created_at")
+        if _in_range(b.get("event_date"), s, e) and str(b.get("status") or "").lower() not in NOT_A_SALE
+    ]
+    ids = [b["id"] for b in bookings]
+    pays: Dict[int, list] = {}
+    if ids:
+        for i in range(0, len(ids), 200):
+            for p in supabase.table("payments").select("booking_id, amount_paid, proof_status, status, paid_at") \
+                    .in_("booking_id", ids[i:i + 200]).execute().data or []:
+                pays.setdefault(p["booking_id"], []).append(p)
+    names = _names(b.get("client_id") for b in bookings)
+
+    rows = []
+    for b in sorted(bookings, key=lambda x: str(x.get("event_date"))):
+        total = float(b.get("total_amount") or 0)
+        paid = sum(float(p.get("amount_paid") or 0) for p in pays.get(b["id"], []) if _paid_state(p))
+        balance = max(0.0, total - paid)
+        rows.append({
+            "invoice": f"INV-{str(b.get('created_at') or '')[:4]}-{int(b['id']):03d}",
+            "event_date": str(b.get("event_date"))[:10],
+            "client": names.get(b.get("client_id"), "Unknown"),
+            "event": b.get("event_name") or "",
+            "status": str(b.get("status") or "").title(),
+            "billed": round(total, 2),
+            "collected": round(paid, 2),
+            "balance": round(balance, 2),
+            "payment_status": "Paid" if total > 0 and balance == 0 else ("Partial" if paid > 0 else "Unpaid"),
+        })
+
+    # Cash actually received during the period (by payment date), regardless of event date.
+    t0, t1 = _ts_range(s, e)
+    received = sum(
+        float(p.get("amount_paid") or 0)
+        for p in _fetch("payments", "amount_paid, proof_status, status, paid_at",
+                        lambda q: q.gte("paid_at", t0).lt("paid_at", t1))
+        if _paid_state(p)
+    )
+    billed = sum(r["billed"] for r in rows)
+    collected = sum(r["collected"] for r in rows)
+    return _report(
+        "Sales and Billing Report", label,
+        [C("invoice", "Invoice"), C("event_date", "Event date"), C("client", "Client"), C("event", "Event"),
+         C("status", "Booking status"), C("billed", "Billed", "money"), C("collected", "Collected", "money"),
+         C("balance", "Balance", "money"), C("payment_status", "Payment")],
+        rows,
+        [
+            {"label": "Bookings", "value": len(rows), "type": "number"},
+            {"label": "Total billed", "value": round(billed, 2), "type": "money"},
+            {"label": "Collected on these bookings", "value": round(collected, 2), "type": "money"},
+            {"label": "Outstanding balance", "value": round(billed - collected, 2), "type": "money"},
+            {"label": "Cash received in period", "value": round(received, 2), "type": "money"},
+            {"label": "Collection rate", "value": f"{collected / billed * 100:.1f}%" if billed else "-", "type": "text"},
+        ],
+        "Billed and collected use bookings whose EVENT date is in the period. "
+        "'Cash received in period' counts verified payments by PAYMENT date.",
+    )
+
+
+def equipment_condition(s: dt.date, e: dt.date, label: str) -> dict:
+    """Current stock status per item, plus damage reports and inspections in the period."""
+    t0, t1 = _ts_range(s, e)
+    maint = _fetch("maintenance_logs", "equipment_id, quantity, status, reported_at",
+                   lambda q: q.gte("reported_at", t0).lt("reported_at", t1))
+    conds = _fetch("equipment_condition_logs", "equipment_id, condition, created_at",
+                   lambda q: q.gte("created_at", t0).lt("created_at", t1).order("created_at", desc=True))
+    lost = _fetch("equipment_lost_logs", "equipment_id, quantity, lost_date",
+                  lambda q: q.gte("lost_date", s.isoformat()).lte("lost_date", e.isoformat()))
+
+    dmg: Dict[int, int] = {}
+    for m in maint:
+        dmg[m["equipment_id"]] = dmg.get(m["equipment_id"], 0) + int(m.get("quantity") or 1)
+    lost_n: Dict[int, int] = {}
+    for l in lost:
+        lost_n[l["equipment_id"]] = lost_n.get(l["equipment_id"], 0) + int(l.get("quantity") or 1)
+    last_cond: Dict[int, str] = {}
+    poor: Dict[int, int] = {}
+    for c in conds:
+        last_cond.setdefault(c["equipment_id"], str(c.get("condition") or "").title())
+        if str(c.get("condition") or "").lower() == "poor":
+            poor[c["equipment_id"]] = poor.get(c["equipment_id"], 0) + 1
+
+    rows = []
+    for eq in sorted(_equipment(), key=lambda x: x["name"]):
+        info = availability_info(eq)
+        rows.append({
+            "equipment": eq["name"],
+            "category": (eq.get("equipment_categories") or {}).get("name") or "-",
+            "total": int(eq.get("total_quantity") or 0),
+            "usable": info["usable_quantity"],
+            "damaged": int(eq.get("damaged_qty") or 0),
+            "under_repair": int(eq.get("under_repair_qty") or 0),
+            "lost": int(eq.get("lost_qty") or 0),
+            "status": info["availability_status"],
+            "damage_reports": dmg.get(eq["id"], 0),
+            "poor_inspections": poor.get(eq["id"], 0),
+            "lost_in_period": lost_n.get(eq["id"], 0),
+            "last_condition": last_cond.get(eq["id"], "-"),
+            "last_maintained": str(eq.get("last_maintained_at") or "-")[:10],
+        })
+    return _report(
+        "Equipment Condition Report", label,
+        [C("equipment", "Equipment"), C("category", "Category"), C("total", "Total", "number"),
+         C("usable", "Usable", "number"), C("damaged", "Damaged", "number"),
+         C("under_repair", "Under repair", "number"), C("lost", "Lost", "number"), C("status", "Status"),
+         C("damage_reports", "Damage reports*", "number"), C("poor_inspections", "Poor inspections*", "number"),
+         C("lost_in_period", "Lost reports*", "number"), C("last_condition", "Last condition*"),
+         C("last_maintained", "Last maintained")],
+        rows,
+        [
+            {"label": "Items", "value": len(rows), "type": "number"},
+            {"label": "Units owned", "value": sum(r["total"] for r in rows), "type": "number"},
+            {"label": "Units unavailable now", "value": sum(r["damaged"] + r["under_repair"] + r["lost"] for r in rows), "type": "number"},
+            {"label": "Damage reports in period", "value": sum(r["damage_reports"] for r in rows), "type": "number"},
+            {"label": "Units reported lost in period", "value": sum(r["lost_in_period"] for r in rows), "type": "number"},
+        ],
+        "Stock columns show the current status. Columns marked * count only entries within the period.",
+    )
+
+
+def frequently_damaged(s: dt.date, e: dt.date, label: str) -> dict:
+    """Items ranked by damage reports (each maintenance log is one damage record)."""
+    t0, t1 = _ts_range(s, e)
+    maint = _fetch("maintenance_logs", "equipment_id, quantity, issue_description, reported_at",
+                   lambda q: q.gte("reported_at", t0).lt("reported_at", t1).order("reported_at", desc=True))
+    by_eq: Dict[int, dict] = {}
+    for m in maint:
+        d = by_eq.setdefault(m["equipment_id"], {"reports": 0, "units": 0, "last": None, "issue": ""})
+        d["reports"] += 1
+        d["units"] += int(m.get("quantity") or 1)
+        if not d["last"]:
+            d["last"] = str(m.get("reported_at") or "")[:10]
+            d["issue"] = (m.get("issue_description") or "")[:120]
+    eqs = {x["id"]: x for x in _equipment()}
+    rows = []
+    for eid, d in sorted(by_eq.items(), key=lambda kv: (-kv[1]["units"], -kv[1]["reports"])):
+        eq = eqs.get(eid, {"name": f"Equipment #{eid}", "total_quantity": 0})
+        total = int(eq.get("total_quantity") or 0)
+        rows.append({
+            "rank": len(rows) + 1,
+            "equipment": eq["name"],
+            "reports": d["reports"],
+            "damaged_units": d["units"],
+            "damage_rate": f"{d['units'] / total * 100:.0f}%" if total else "-",
+            "flag": "FREQUENTLY DAMAGED" if d["units"] >= FREQUENT_DAMAGE_THRESHOLD else "",
+            "last_report": d["last"],
+            "last_issue": d["issue"],
+        })
+    flagged = sum(1 for r in rows if r["flag"])
+    return _report(
+        "Frequently Damaged Equipment", label,
+        [C("rank", "#", "number"), C("equipment", "Equipment"), C("reports", "Reports", "number"),
+         C("damaged_units", "Damaged units", "number"), C("damage_rate", "Units damaged vs owned"),
+         C("flag", "Flag"), C("last_report", "Last report"), C("last_issue", "Last issue")],
+        rows,
+        [
+            {"label": "Damage reports", "value": len(maint), "type": "number"},
+            {"label": "Items with damage", "value": len(rows), "type": "number"},
+            {"label": f"Flagged (>= {FREQUENT_DAMAGE_THRESHOLD} damaged units)", "value": flagged, "type": "number"},
+        ],
+        f"An item is flagged when {FREQUENT_DAMAGE_THRESHOLD} or more units were reported damaged in the period. "
+        f"The Inventory badge uses the same threshold over the last 12 months.",
+    )
+
+
+def _booking_lines(s: dt.date, e: dt.date) -> List[dict]:
+    rows = _fetch(
+        "booking_equipment",
+        "quantity, equipment_id, equipment(name), bookings!inner(id, event_date, status)",
+        lambda q: q.gte("bookings.event_date", s.isoformat()).lte("bookings.event_date", e.isoformat()),
+    )
+    return [r for r in rows if str((r.get("bookings") or {}).get("status") or "").lower() not in CANCELLED | {"declined"}]
+
+
+def most_demanded(s: dt.date, e: dt.date, label: str) -> dict:
+    lines = _booking_lines(s, e)
+    by_eq: Dict[int, dict] = {}
+    for r in lines:
+        d = by_eq.setdefault(r["equipment_id"], {"name": (r.get("equipment") or {}).get("name") or "?",
+                                                 "units": 0, "bookings": set()})
+        d["units"] += int(r.get("quantity") or 1)
+        d["bookings"].add(r["bookings"]["id"])
+    total_bookings = len({r["bookings"]["id"] for r in lines})
+    eqs = {x["id"]: x for x in _equipment()}
+    rows = []
+    for eid, d in sorted(by_eq.items(), key=lambda kv: (-len(kv[1]["bookings"]), -kv[1]["units"])):
+        rows.append({
+            "rank": len(rows) + 1,
+            "equipment": d["name"],
+            "bookings": len(d["bookings"]),
+            "units_requested": d["units"],
+            "share": f"{len(d['bookings']) / total_bookings * 100:.0f}%" if total_bookings else "-",
+            "owned": int((eqs.get(eid) or {}).get("total_quantity") or 0),
+        })
+    return _report(
+        "Most-Demanded Equipment", label,
+        [C("rank", "#", "number"), C("equipment", "Equipment"), C("bookings", "Bookings", "number"),
+         C("units_requested", "Units requested", "number"), C("share", "% of bookings"),
+         C("owned", "Units owned", "number")],
+        rows,
+        [
+            {"label": "Bookings with equipment", "value": total_bookings, "type": "number"},
+            {"label": "Different items requested", "value": len(rows), "type": "number"},
+            {"label": "Top item", "value": rows[0]["equipment"] if rows else "-", "type": "text"},
+        ],
+        "Counts pending, approved, ongoing and completed bookings whose event date is in the period.",
+    )
+
+
+def busiest_months(s: dt.date, e: dt.date, label: str) -> dict:
+    bookings = [
+        b for b in _fetch("bookings", "id, event_date, status, total_amount")
+        if _in_range(b.get("event_date"), s, e)
+    ]
+    months: Dict[str, dict] = {}
+    # Every month in the range appears, even with zero bookings.
+    cur = dt.date(s.year, s.month, 1)
+    while cur <= e:
+        months[cur.strftime("%Y-%m")] = {"bookings": 0, "confirmed": 0, "cancelled": 0, "value": 0.0}
+        cur = dt.date(cur.year + (cur.month == 12), cur.month % 12 + 1, 1)
+    for b in bookings:
+        key = str(b["event_date"])[:7]
+        m = months.setdefault(key, {"bookings": 0, "confirmed": 0, "cancelled": 0, "value": 0.0})
+        st = str(b.get("status") or "").lower()
+        if st in CANCELLED or st == "declined":
+            m["cancelled"] += 1
+            continue
+        m["bookings"] += 1
+        if st not in ("pending",):
+            m["confirmed"] += 1
+            m["value"] += float(b.get("total_amount") or 0)
+    ranked = sorted(months.items(), key=lambda kv: -kv[1]["bookings"])
+    rank_of = {k: i + 1 for i, (k, v) in enumerate(ranked) if v["bookings"] > 0}
+    rows = [
+        {
+            "month": dt.datetime.strptime(k, "%Y-%m").strftime("%B %Y"),
+            "bookings": v["bookings"],
+            "confirmed": v["confirmed"],
+            "cancelled_declined": v["cancelled"],
+            "booking_value": round(v["value"], 2),
+            "rank": rank_of.get(k, "-"),
+        }
+        for k, v in sorted(months.items())
+    ]
+    busiest = ranked[0] if ranked and ranked[0][1]["bookings"] > 0 else None
+    return _report(
+        "Busiest Booking Months", label,
+        [C("month", "Month"), C("bookings", "Bookings", "number"), C("confirmed", "Confirmed", "number"),
+         C("cancelled_declined", "Cancelled / declined", "number"),
+         C("booking_value", "Confirmed value", "money"), C("rank", "Rank")],
+        rows,
+        [
+            {"label": "Bookings in period", "value": sum(r["bookings"] for r in rows), "type": "number"},
+            {"label": "Busiest month",
+             "value": dt.datetime.strptime(busiest[0], "%Y-%m").strftime("%B %Y") if busiest else "-", "type": "text"},
+            {"label": "Average per month",
+             "value": round(sum(r["bookings"] for r in rows) / max(1, len(rows)), 1), "type": "number"},
+        ],
+        "Bookings are counted by event date; cancelled and declined requests are shown separately.",
+    )
+
+
+REPORTS = {
+    "sales-billing": sales_billing,
+    "equipment-condition": equipment_condition,
+    "frequently-damaged": frequently_damaged,
+    "most-demanded": most_demanded,
+    "busiest-months": busiest_months,
+}
+
+
+def _build(report: str, period: str, year, quarter, start, end) -> dict:
+    fn = REPORTS.get(report)
+    if not fn:
+        raise HTTPException(status_code=404, detail=f"Unknown report. Use one of: {', '.join(REPORTS)}")
+    s, e, label = _period(period, year, quarter, start, end)
+    try:
+        return fn(s, e, label)
+    except HTTPException:
+        raise
+    except Exception as ex:  # noqa: BLE001
+        print(f"[reports] {report} failed: {ex!r}")
+        raise HTTPException(status_code=500, detail=f"Could not build the report: {ex}")
+
+
+@router.get("")
+def list_reports(user=Depends(get_current_user)):
+    _require_admin(user)
+    return [{"id": k, "title": v.__doc__.strip().split("\n")[0] if v.__doc__ else k} for k, v in REPORTS.items()]
+
+
+# ---------------------------------------------------------------- export
+
+def _cell(value, kind: str) -> str:
+    if kind == "money":
+        try:
+            return f"PHP {float(value):,.2f}"
+        except (TypeError, ValueError):
+            return str(value)
+    return "" if value is None else str(value)
+
+
+def _csv(rep: dict) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([rep["title"]])
+    w.writerow([f"Period: {rep['period_label']}"])
+    w.writerow([])
+    w.writerow([c["label"] for c in rep["columns"]])
+    for r in rep["rows"]:
+        w.writerow([r.get(c["key"], "") for c in rep["columns"]])
+    w.writerow([])
+    for sm in rep["summary"]:
+        w.writerow([sm["label"], sm["value"]])
+    return buf.getvalue().encode("utf-8-sig")   # BOM so Excel opens it in UTF-8
+
+
+def _xlsx(rep: dict) -> bytes:
+    from openpyxl import Workbook  # noqa: PLC0415
+    from openpyxl.styles import Alignment, Font, PatternFill  # noqa: PLC0415
+    from openpyxl.utils import get_column_letter  # noqa: PLC0415
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = rep["title"][:31]
+    ws["A1"] = rep["title"]
+    ws["A1"].font = Font(bold=True, size=14)
+    ws["A2"] = f"Period: {rep['period_label']}"
+    ws["A3"] = f"Generated: {rep['generated_at']}"
+    head = 5
+    for i, c in enumerate(rep["columns"], start=1):
+        cell = ws.cell(row=head, column=i, value=c["label"])
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="B91C1C")
+        cell.alignment = Alignment(horizontal="center", wrap_text=True)
+    for ri, r in enumerate(rep["rows"], start=head + 1):
+        for ci, c in enumerate(rep["columns"], start=1):
+            v = r.get(c["key"], "")
+            cell = ws.cell(row=ri, column=ci, value=v)
+            if c["type"] == "money":
+                cell.number_format = '"PHP" #,##0.00'
+    end = head + len(rep["rows"]) + 2
+    ws.cell(row=end, column=1, value="Summary").font = Font(bold=True)
+    for i, sm in enumerate(rep["summary"], start=end + 1):
+        ws.cell(row=i, column=1, value=sm["label"])
+        cell = ws.cell(row=i, column=2, value=sm["value"])
+        if sm.get("type") == "money":
+            cell.number_format = '"PHP" #,##0.00'
+    if rep.get("notes"):
+        ws.cell(row=end + len(rep["summary"]) + 2, column=1, value=rep["notes"]).font = Font(italic=True)
+    for i, c in enumerate(rep["columns"], start=1):
+        width = max([len(c["label"])] + [len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:200]])
+        ws.column_dimensions[get_column_letter(i)].width = min(45, max(10, width + 2))
+    ws.freeze_panes = ws.cell(row=head + 1, column=1)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _pdf(rep: dict) -> bytes:
+    from fpdf import FPDF  # noqa: PLC0415
+
+    def t(v):
+        return str(v if v is not None else "").encode("latin-1", "replace").decode("latin-1")
+
+    cols = rep["columns"]
+    pdf = FPDF(orientation="L" if len(cols) > 6 else "P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=12)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 9, t(rep["title"]), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(100, 100, 100)
+    pdf.cell(0, 5, t(f"Livestream Manila - StreamSync | Period: {rep['period_label']} | Generated {rep['generated_at']}"),
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(3)
+
+    # Summary boxes
+    pdf.set_font("Helvetica", "", 9)
+    for sm in rep["summary"]:
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(70, 5, t(sm["label"]))
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(0, 5, t(_cell(sm["value"], sm.get("type", "text"))), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+
+    # Column widths proportional to content
+    usable = pdf.w - pdf.l_margin - pdf.r_margin
+    lens = [max(len(c["label"]), *[len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:100]] or [4])
+            for c in cols]
+    lens = [min(max(l, 4), 40) for l in lens]
+    widths = [usable * l / sum(lens) for l in lens]
+
+    def header():
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.set_fill_color(185, 28, 28)
+        pdf.set_text_color(255, 255, 255)
+        for c, w in zip(cols, widths):
+            pdf.cell(w, 7, t(c["label"]), border=1, fill=True, align="C")
+        pdf.ln()
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "", 8)
+
+    header()
+    fill = False
+    for r in rep["rows"]:
+        if pdf.get_y() > pdf.h - 18:
+            pdf.add_page()
+            header()
+        pdf.set_fill_color(245, 245, 245)
+        for c, w in zip(cols, widths):
+            text = _cell(r.get(c["key"]), c["type"])
+            max_chars = max(3, int(w / 1.7))
+            if len(text) > max_chars:
+                text = text[: max_chars - 2] + ".."
+            pdf.cell(w, 6, t(text), border=1, fill=fill,
+                     align="R" if c["type"] in ("money", "number") else "L")
+        pdf.ln()
+        fill = not fill
+    if not rep["rows"]:
+        pdf.cell(0, 8, "No records in this period.", new_x="LMARGIN", new_y="NEXT")
+    if rep.get("notes"):
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.multi_cell(0, 4, t(rep["notes"]))
+    return bytes(pdf.output())
+
+
+EXPORTERS = {
+    "csv": (_csv, "text/csv; charset=utf-8", "csv"),
+    "xlsx": (_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
+    "pdf": (_pdf, "application/pdf", "pdf"),
+}
+
+
+@router.get("/{report}/export")
+def export_report(
+    report: str,
+    format: str = Query("pdf"),
+    period: str = Query("current_year"),
+    year: Optional[int] = None,
+    quarter: Optional[int] = None,
+    start: Optional[dt.date] = None,
+    end: Optional[dt.date] = None,
+    user=Depends(get_current_user),
+):
+    _require_admin(user)
+    if format not in EXPORTERS:
+        raise HTTPException(status_code=400, detail="format must be pdf, xlsx or csv")
+    rep = _build(report, period, year, quarter, start, end)
+    fn, media, ext = EXPORTERS[format]
+    try:
+        content = fn(rep)
+    except ImportError:
+        raise HTTPException(status_code=500, detail="Excel export needs openpyxl: run pip install openpyxl")
+    filename = f"StreamSync-{report}-{_today().isoformat()}.{ext}"
+    return Response(content=content, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.get("/{report}")
+def get_report(
+    report: str,
+    period: str = Query("current_year"),
+    year: Optional[int] = None,
+    quarter: Optional[int] = None,
+    start: Optional[dt.date] = None,
+    end: Optional[dt.date] = None,
+    user=Depends(get_current_user),
+):
+    _require_admin(user)
+    return _build(report, period, year, quarter, start, end)

@@ -7,6 +7,8 @@ from datetime import datetime
 import os
 from google import genai
 
+from app.utils.inventory import booking_equipment_warnings
+
 router = APIRouter(tags=["staff-deployment"])
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
@@ -137,9 +139,11 @@ def assign_staff(booking_id: int, assignment: AssignStaffRequest, user=Depends(g
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
 
-    booking = supabase.table("bookings").select("id").eq("id", booking_id).execute()
+    booking = supabase.table("bookings").select("id, status").eq("id", booking_id).execute()
     if not booking.data:
         raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.data[0]["status"] in ("cancelled", "declined"):
+        raise HTTPException(status_code=409, detail="You can't assign staff to a cancelled or declined booking")
 
     rows = [
         {
@@ -156,7 +160,22 @@ def assign_staff(booking_id: int, assignment: AssignStaffRequest, user=Depends(g
     if not result.data:
         raise HTTPException(status_code=500, detail="Failed to assign staff")
 
-    return {"booking_id": booking_id, "assigned": result.data}
+    # Warn the admin when the event's equipment has unavailable or frequently damaged units.
+    try:
+        warnings = booking_equipment_warnings(booking_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[staff_deployment] equipment warning check failed: {e}")
+        warnings = []
+
+    return {"booking_id": booking_id, "assigned": result.data, "equipment_warnings": warnings}
+
+
+@router.get("/bookings/{booking_id}/equipment-warnings")
+def get_equipment_warnings(booking_id: int, user=Depends(get_current_user)):
+    """Shown in the assign-staff modal before the admin confirms."""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return {"booking_id": booking_id, "warnings": booking_equipment_warnings(booking_id)}
 
 
 @router.get("/staff")
