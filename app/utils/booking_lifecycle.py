@@ -10,6 +10,7 @@ A booking is CONFIRMED only when BOTH are true:
   2. its downpayment has been verified by the admin.
 Loyalty credit is counted at that moment (once), not at approval.
 """
+import os
 import time
 from datetime import datetime, timedelta
 from typing import Optional
@@ -27,12 +28,18 @@ CANCELLATION_LIMIT = 3
 COUNT_MISSED_DOWNPAYMENT = True
 # An admin cancelling a booking (e.g. on the client's request by phone) counts
 # only when the admin ticks "client requested" in the request.
-# Refund of the VERIFIED amount paid, by days before the event (Register page policy).
+# Refund of the VERIFIED amount paid, by days before the event
+# (manuscript, "Cancellation and Refund Policy"):
+#   over 30 days  -> 100% of the downpayment, no deductions
+#   15 to 30 days -> 50% of the downpayment
+#   under 15 days -> forfeited (no refund)
+# Force majeure (Livestream Manila cancels) -> 100%, and it never counts against the client.
 REFUND_RULES = (
-    (30, 0.95, "30+ days before the event: full refund less 5% processing fee"),
-    (15, 0.50, "15-29 days before the event: 50% of the downpayment refunded"),
-    (0, 0.00, "Less than 15 days before the event: non-refundable"),
+    (31, 1.00, "Over 30 days before the event: 100% refund of the downpayment, no deductions"),
+    (15, 0.50, "15 to 30 days before the event: 50% of the downpayment refunded"),
+    (0, 0.00, "Less than 15 days before the event: downpayment forfeited"),
 )
+FORCE_MAJEURE_RULE = "Force majeure: full refund of the downpayment within 5 business days"
 CONFIRMED_STATUSES = ("approved", "ongoing", "completed")
 
 _EXPIRY_CHECK_INTERVAL_SECONDS = 60
@@ -184,6 +191,7 @@ def expire_unpaid_bookings() -> int:
             )
         except Exception as e:  # noqa: BLE001
             print(f"[lifecycle] could not log auto-cancellation for booking {b['id']}: {e}")
+        release_staff(b["id"])
         _email_released(b)
 
     return released
@@ -250,13 +258,17 @@ def _verified_paid(booking_id: int) -> float:
 verified_paid = _verified_paid
 
 
-def compute_refund(amount_paid: float, event_date: Optional[str], cancelled_at: datetime) -> dict:
+def compute_refund(amount_paid: float, event_date: Optional[str], cancelled_at: datetime,
+                   force_majeure: bool = False) -> dict:
     """Refund owed under the cancellation policy, from the verified amount paid."""
     days = None
     try:
         days = (datetime.fromisoformat(str(event_date)[:10]).date() - (cancelled_at + timedelta(hours=8)).date()).days
     except (TypeError, ValueError):
         pass
+    if force_majeure and amount_paid > 0:
+        return {"days_before_event": days, "refund_amount": round(amount_paid, 2),
+                "refund_status": "pending", "rule": FORCE_MAJEURE_RULE}
     if amount_paid <= 0:
         return {"days_before_event": days, "refund_amount": 0.0, "refund_status": "not_applicable",
                 "rule": "Nothing was paid, so nothing is refunded"}
@@ -273,7 +285,7 @@ def compute_refund(amount_paid: float, event_date: Optional[str], cancelled_at: 
 
 
 def record_cancellation(booking: dict, *, source: str, reason: Optional[str],
-                        cancelled_by: Optional[str], counts: bool) -> dict:
+                        cancelled_by: Optional[str], counts: bool, force_majeure: bool = False) -> dict:
     """
     Write the Cancellation Logs row and apply the client policy:
     each counted cancellation adds 1 to clients.cancellation_count, and at
@@ -282,7 +294,10 @@ def record_cancellation(booking: dict, *, source: str, reason: Optional[str],
     """
     now = datetime.utcnow()
     paid = _verified_paid(booking["id"])
-    refund = compute_refund(paid, booking.get("event_date"), now)
+    refund = compute_refund(paid, booking.get("event_date"), now, force_majeure=force_majeure)
+    if force_majeure:
+        counts = False  # never the client's fault
+        reason = f"Force majeure: {reason}" if reason and not reason.lower().startswith("force majeure") else (reason or "Force majeure")
 
     row = {
         "booking_id": booking["id"],
@@ -300,7 +315,8 @@ def record_cancellation(booking: dict, *, source: str, reason: Optional[str],
         "counts_toward_policy": bool(counts),
     }
     saved = supabase.table("booking_cancellations").insert(row).execute().data
-    result = {"cancellation": saved[0] if saved else row, "cancellation_count": None, "blacklisted": False}
+    result = {"cancellation": saved[0] if saved else row, "cancellation_count": None, "blacklisted": False,
+              "refund_rule": refund["rule"]}
 
     client_id = booking.get("client_id")
     if counts and client_id:
@@ -365,3 +381,40 @@ def _email_blacklisted(client_id: str) -> None:
         )
     except Exception as e:  # noqa: BLE001
         print(f"[lifecycle] blacklist email failed: {e}")
+
+
+# ---------------------------------------------------------------- after a cancellation
+
+def release_staff(booking_id: int) -> None:
+    """Manuscript: staff assigned to a cancelled booking become available again."""
+    try:
+        supabase.table("staff_assignments").update({"status": "cancelled"}).eq("booking_id", booking_id).execute()
+    except Exception as e:  # noqa: BLE001
+        print(f"[lifecycle] could not release staff for booking {booking_id}: {e}")
+
+
+def email_cancellation(booking: dict, cancellation: dict, refund_rule: str) -> None:
+    """Manuscript: automated cancellation email to the client and the admin."""
+    try:
+        when = (datetime.utcnow() + timedelta(hours=8)).strftime("%B %d, %Y %I:%M %p")
+        refund = float(cancellation.get("refund_amount") or 0)
+        body = (
+            f"<p><strong>{booking.get('event_name')}</strong> (booking BK-{booking['id']}, event date "
+            f"{booking.get('event_date')}) was cancelled on {when} (Philippine time).</p>"
+            f"<p>Reason: {cancellation.get('reason') or 'not given'}</p>"
+            f"<p>Refund: PHP {refund:,.2f} &mdash; {refund_rule}.</p>"
+        )
+        user = supabase.table("users").select("email, name").eq("id", booking.get("client_id")).execute().data
+        if user and user[0].get("email"):
+            send_email(
+                to=user[0]["email"],
+                subject=f"Booking cancelled: {booking.get('event_name')}",
+                html=f"<p>Hi {user[0].get('name') or 'there'},</p>{body}"
+                     + ("<p>We'll send your refund through your original payment method within 5 business days.</p>"
+                        if refund > 0 else ""),
+            )
+        admin_inbox = os.getenv("CONTACT_INBOX") or os.getenv("GMAIL_USER")
+        if admin_inbox:
+            send_email(to=admin_inbox, subject=f"[StreamSync] Booking BK-{booking['id']} cancelled", html=body)
+    except Exception as e:  # noqa: BLE001
+        print(f"[lifecycle] cancellation email failed: {e}")

@@ -6,7 +6,14 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timedelta, timezone
 from app.services.booking_notification import send_approval_email, booking_contract_data
-from app.services.distance import DistanceError, transport_fee, venue_distance
+from app.services.distance import (
+    DistanceError,
+    office_location,
+    pin_distance,
+    search_places,
+    transport_fee,
+    venue_distance,
+)
 from app.services.pdf_services import build_booking_pdf
 from app.utils.booking_lifecycle import (
     payment_deadline,
@@ -14,6 +21,8 @@ from app.utils.booking_lifecycle import (
     finalize_confirmed_booking,
     maybe_expire_unpaid_bookings,
     record_cancellation,
+    release_staff,
+    email_cancellation,
     client_block_reason,
     compute_refund,
     verified_paid,
@@ -104,6 +113,8 @@ class BookingCreate(BaseModel):
     equipment: List[str] = []
     status: str
     distance_km: Optional[float] = Field(None, ge=0, le=2000)   # from the map lookup on the form
+    venue_lat: Optional[float] = Field(None, ge=-90, le=90)     # the pin the client dropped
+    venue_lng: Optional[float] = Field(None, ge=-180, le=180)
 
 
 def resolve_equipment_names(requested: List[str]) -> List[str]:
@@ -359,7 +370,12 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
         notes_parts.append(f"🎉 Loyalty Discount Applied: {loyalty_pct}% off (valued client, 3+ confirmed bookings)")
     combined_notes = " | ".join(notes_parts) if notes_parts else None
 
+    pin = {}
+    if booking.venue_lat is not None and booking.venue_lng is not None:
+        pin = {"venue_lat": booking.venue_lat, "venue_lng": booking.venue_lng}
+
     booking_result = supabase.table("bookings").insert({
+        **pin,
         "client_id": user["user_id"],
         "event_name": booking.event_name,
         "event_type": mapped_event_type,
@@ -448,6 +464,30 @@ def get_my_policy_status(user=Depends(get_current_user)):
         "cancellations_left": max(0, CANCELLATION_LIMIT - count),
         "message": client_block_reason(user["user_id"]),
     }
+
+
+@router.get("/office-location")
+def get_office_location(user=Depends(get_current_user)):
+    """Where the map starts and where distances are measured from."""
+    return office_location()
+
+
+@router.get("/places")
+def find_places(q: str = Query(..., min_length=3), user=Depends(get_current_user)):
+    """Search suggestions for the map picker."""
+    try:
+        return search_places(q)
+    except DistanceError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@router.get("/pin-distance")
+def get_pin_distance(lat: float = Query(...), lng: float = Query(...), user=Depends(get_current_user)):
+    """Road distance, transport fee, address and route line for a pin dropped on the map."""
+    try:
+        return pin_distance(lat, lng)
+    except DistanceError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @router.get("/distance")
@@ -599,7 +639,8 @@ class CancelBody(BaseModel):
 CANCELLABLE = ("pending", "approved")
 
 
-def _cancel(booking: dict, *, reason: str, source: str, by: str, counts: bool) -> dict:
+def _cancel(booking: dict, *, reason: str, source: str, by: str, counts: bool,
+            force_majeure: bool = False, background_tasks: Optional[BackgroundTasks] = None) -> dict:
     now = datetime.utcnow().isoformat()
     notes = booking.get("notes") or ""
     tag = f"[CANCELLED by {source}: {reason or 'no reason given'}]"
@@ -618,7 +659,13 @@ def _cancel(booking: dict, *, reason: str, source: str, by: str, counts: bool) -
     )
     if not res.data:
         raise HTTPException(status_code=409, detail="This booking can no longer be cancelled")
-    policy = record_cancellation(booking, source=source, reason=reason, cancelled_by=by, counts=counts)
+    policy = record_cancellation(booking, source=source, reason=reason, cancelled_by=by,
+                                 counts=counts, force_majeure=force_majeure)
+    release_staff(booking["id"])
+    if background_tasks is not None:
+        background_tasks.add_task(email_cancellation, booking, policy["cancellation"], policy["refund_rule"])
+    else:
+        email_cancellation(booking, policy["cancellation"], policy["refund_rule"])
     return {"booking": res.data[0], **policy}
 
 
@@ -642,7 +689,8 @@ def cancel_preview(booking_id: int, user=Depends(get_current_user)):
 
 
 @router.post("/{booking_id}/cancel")
-def client_cancel_booking(booking_id: int, body: CancelBody, user=Depends(get_current_user)):
+def client_cancel_booking(booking_id: int, body: CancelBody, background_tasks: BackgroundTasks,
+                          user=Depends(get_current_user)):
     """The client cancels their own booking. It is logged and counts toward the 3-cancellation limit."""
     rows = supabase.table("bookings").select("*").eq("id", booking_id).execute().data
     if not rows or rows[0]["client_id"] != user["user_id"]:
@@ -652,7 +700,8 @@ def client_cancel_booking(booking_id: int, body: CancelBody, user=Depends(get_cu
         raise HTTPException(status_code=409, detail="Only pending or approved bookings can be cancelled")
     if not body.reason.strip():
         raise HTTPException(status_code=400, detail="Please give a reason for cancelling")
-    out = _cancel(b, reason=body.reason.strip(), source="client", by=user["user_id"], counts=True)
+    out = _cancel(b, reason=body.reason.strip(), source="client", by=user["user_id"], counts=True,
+                  background_tasks=background_tasks)
     left = max(0, CANCELLATION_LIMIT - (out.get("cancellation_count") or 0))
     out["message"] = (
         "Booking cancelled. Your account has reached the cancellation limit, so new bookings are on hold."
@@ -720,12 +769,15 @@ def update_booking_status(
     status: str,
     reason: Optional[str] = None,
     client_requested: bool = False,
+    force_majeure: bool = False,
     user=Depends(get_current_user),
 ):
     """
     Admin approves / declines / completes / cancels.
     Cancelling here is logged in Cancellation Logs; it counts toward the client's
     limit only with ?client_requested=true (e.g. the client asked by phone).
+    ?force_majeure=true (weather, disaster, lockdown, unresolvable equipment failure)
+    refunds the full downpayment and never counts against the client.
     """
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
@@ -738,10 +790,12 @@ def update_booking_status(
             raise HTTPException(status_code=404, detail="Booking not found")
         out = _cancel(
             rows[0],
-            reason=(reason or "").strip() or "Cancelled by admin",
+            reason=(reason or "").strip() or ("Force majeure" if force_majeure else "Cancelled by admin"),
             source="admin",
             by=user["user_id"],
-            counts=client_requested,
+            counts=client_requested and not force_majeure,
+            force_majeure=force_majeure,
+            background_tasks=background_tasks,
         )
         return {**out["booking"], "cancellation_count": out.get("cancellation_count"), "blacklisted": out.get("blacklisted")}
 

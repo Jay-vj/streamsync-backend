@@ -12,9 +12,10 @@ TERMS_AND_CONDITIONS = [
      "balance must be settled on or before the event date. Payments are made through the StreamSync "
      "Billing & Payments page and are valid only once verified by the admin."),
     ("Cancellation and refunds",
-     "Refunds are based on the verified amount paid: 30 or more days before the event - full refund "
-     "less a 5% processing fee; 15 to 29 days before - 50% refund; less than 15 days before - "
-     "non-refundable. A no-show forfeits the downpayment."),
+     "Refunds are based on the verified downpayment: cancelled over 30 days before the event - 100% "
+     "refund with no deductions; 15 to 30 days before - 50% refund; less than 15 days before - the "
+     "downpayment is forfeited. A client who does not cancel and does not attend (no-show) forfeits the "
+     "entire downpayment."),
     ("Client cancellation limit",
      "Every cancelled booking, including a booking released for a missed downpayment, is recorded "
      "on the client's account. After 3 cancellations the account is blacklisted and cannot make new "
@@ -27,8 +28,10 @@ TERMS_AND_CONDITIONS = [
      "The client must provide safe access, power supply and setup space at the venue. Transport fees "
      "are computed from the road distance between the Livestream Manila office and the venue."),
     ("Force majeure",
-     "If the event cannot proceed due to severe weather, natural disasters or government orders, the "
-     "booking may be rescheduled without penalty within 90 days."),
+     "If Livestream Manila must cancel for reasons beyond its control (severe weather, natural disaster, "
+     "government-declared quarantine, or critical equipment failure with no available backup), the full "
+     "downpayment is refunded through the original payment method within 5 business days and the client "
+     "gets rebooking priority at no extra cost. This does not count against the client."),
 ]
 
 
