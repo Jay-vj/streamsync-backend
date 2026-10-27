@@ -92,7 +92,7 @@ def _route_ors(lat: float, lng: float) -> float:
     r = httpx.post(
         f"{ORS_ROUTING_BASE}/v2/directions/driving-car",
         headers={"Authorization": _ors_key(), "Content-Type": "application/json"},
-        json={"coordinates": [[o["lng"], o["lat"]], [lng, lat]]},
+        json={"coordinates": [[o["lng"], o["lat"]], [lng, lat]], "radiuses": [-1, -1]},
         timeout=TIMEOUT,
     )
     r.raise_for_status()
@@ -212,41 +212,79 @@ def venue_distance(address: str) -> dict:
 # Used by the booking form's "Pin on map" (like a ride-hailing app): search
 # suggestions, the address of a dropped pin, and the road route from the office.
 
-def _route_with_path(lat: float, lng: float) -> tuple:
-    """(km, [[lat, lng], ...] road path from the office to the pin)."""
+def _explain(e: Exception) -> str:
+    """Readable reason for the server log, including OpenRouteService's own message."""
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        try:
+            body = resp.text[:300]
+        except Exception:  # noqa: BLE001
+            body = ""
+        return f"HTTP {resp.status_code}: {body}"
+    return repr(e)
+
+
+def _route_ors_path(lat: float, lng: float) -> tuple:
     o = office_location()
+    r = httpx.post(
+        f"{ORS_ROUTING_BASE}/v2/directions/driving-car/geojson",
+        headers={"Authorization": _ors_key(), "Content-Type": "application/json"},
+        # radiuses -1 = snap each point to the nearest road, however far (pins inside
+        # subdivisions or fields are often more than 350 m from a mapped road).
+        json={"coordinates": [[o["lng"], o["lat"]], [lng, lat]], "radiuses": [-1, -1]},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    feat = (r.json().get("features") or [None])[0]
+    if not feat:
+        raise DistanceError("No driving route found to that pin.")
+    km = feat["properties"]["summary"]["distance"] / 1000
+    return km, [[c[1], c[0]] for c in feat["geometry"]["coordinates"]]
+
+
+def _route_osrm_path(lat: float, lng: float) -> tuple:
+    o = office_location()
+    r = httpx.get(
+        f"https://router.project-osrm.org/route/v1/driving/{o['lng']},{o['lat']};{lng},{lat}",
+        params={"overview": "simplified", "geometries": "geojson"},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    routes = r.json().get("routes") or []
+    if not routes:
+        raise DistanceError("No driving route found to that pin.")
+    km = routes[0]["distance"] / 1000
+    return km, [[c[1], c[0]] for c in routes[0]["geometry"]["coordinates"]]
+
+
+def _route_with_path(lat: float, lng: float) -> tuple:
+    """(km, [[lat, lng], ...], provider). OpenRouteService first; the free OSRM server if it fails."""
     if _ors_key():
-        r = httpx.post(
-            f"{ORS_ROUTING_BASE}/v2/directions/driving-car/geojson",
-            headers={"Authorization": _ors_key(), "Content-Type": "application/json"},
-            json={"coordinates": [[o["lng"], o["lat"]], [lng, lat]]},
-            timeout=TIMEOUT,
-        )
-        r.raise_for_status()
-        feat = (r.json().get("features") or [None])[0]
-        if not feat:
-            raise DistanceError("No driving route found to that pin.")
-        km = feat["properties"]["summary"]["distance"] / 1000
-        coords = feat["geometry"]["coordinates"]
-    else:
-        r = httpx.get(
-            f"https://router.project-osrm.org/route/v1/driving/{o['lng']},{o['lat']};{lng},{lat}",
-            params={"overview": "simplified", "geometries": "geojson"},
-            timeout=TIMEOUT,
-        )
-        r.raise_for_status()
-        routes = r.json().get("routes") or []
-        if not routes:
-            raise DistanceError("No driving route found to that pin.")
-        km = routes[0]["distance"] / 1000
-        coords = routes[0]["geometry"]["coordinates"]
-    return km, [[c[1], c[0]] for c in coords]
+        try:
+            km, path = _route_ors_path(lat, lng)
+            return km, path, "OpenRouteService"
+        except (httpx.HTTPError, KeyError, ValueError, IndexError, DistanceError) as e:
+            print(f"[distance] OpenRouteService route failed, trying OSRM: {_explain(e)}")
+    km, path = _route_osrm_path(lat, lng)
+    return km, path, "OpenStreetMap (OSRM)"
+
+
+def _reverse_nominatim(lat: float, lng: float) -> Optional[str]:
+    _osm_wait()
+    r = httpx.get(
+        "https://nominatim.openstreetmap.org/reverse",
+        params={"lat": lat, "lon": lng, "format": "json", "zoom": 18},
+        headers={"User-Agent": "StreamSync capstone (Livestream Manila booking system)"},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    return r.json().get("display_name")
 
 
 def reverse_geocode(lat: float, lng: float) -> str:
     """A readable address for a dropped pin (falls back to the coordinates)."""
-    try:
-        if _ors_key():
+    if _ors_key():
+        try:
             r = httpx.get(
                 f"{ORS_GEOCODE_BASE}/reverse",
                 headers={"Authorization": _ors_key()},
@@ -255,60 +293,94 @@ def reverse_geocode(lat: float, lng: float) -> str:
             )
             r.raise_for_status()
             feats = r.json().get("features") or []
-            if feats:
-                return feats[0]["properties"].get("label") or f"{lat:.5f}, {lng:.5f}"
-        else:
-            _osm_wait()
-            r = httpx.get(
-                "https://nominatim.openstreetmap.org/reverse",
-                params={"lat": lat, "lon": lng, "format": "json", "zoom": 18},
-                headers={"User-Agent": "StreamSync capstone (Livestream Manila booking system)"},
-                timeout=TIMEOUT,
-            )
-            r.raise_for_status()
-            name = r.json().get("display_name")
-            if name:
-                return name
+            if feats and feats[0]["properties"].get("label"):
+                return feats[0]["properties"]["label"]
+        except (httpx.HTTPError, KeyError, ValueError, IndexError) as e:
+            print(f"[distance] OpenRouteService reverse failed, trying Nominatim: {_explain(e)}")
+    try:
+        name = _reverse_nominatim(lat, lng)
+        if name:
+            return name
     except (httpx.HTTPError, KeyError, ValueError) as e:
-        print(f"[distance] reverse geocode failed: {e!r}")
+        print(f"[distance] reverse geocode failed: {_explain(e)}")
     return f"{lat:.5f}, {lng:.5f}"
 
 
-def search_places(query: str, limit: int = 5) -> list:
-    """Search suggestions for the map's search box: [{label, lat, lng}]."""
+def _search_ors(query: str, limit: int) -> list:
+    o = office_location()
+    r = httpx.get(
+        f"{ORS_GEOCODE_BASE}/autocomplete",
+        headers={"Authorization": _ors_key()},
+        params={"api_key": _ors_key(), "text": query, "boundary.country": "PH", "size": limit,
+                "focus.point.lat": o["lat"], "focus.point.lon": o["lng"]},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    out = []
+    for f in r.json().get("features") or []:
+        p = f.get("properties") or {}
+        out.append({
+            "label": p.get("label"),
+            "name": p.get("name") or p.get("label"),
+            # second line, e.g. "Pasay, Metro Manila"
+            "detail": ", ".join(x for x in (p.get("locality") or p.get("county"), p.get("region")) if x),
+            "lat": f["geometry"]["coordinates"][1],
+            "lng": f["geometry"]["coordinates"][0],
+        })
+    return out
+
+
+def _search_nominatim(query: str, limit: int) -> list:
+    _osm_wait()
+    r = httpx.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={"q": query, "format": "json", "limit": limit, "countrycodes": "ph",
+                "viewbox": "120.6,15.2,121.6,14.0"},  # prefer Metro Manila and nearby provinces
+        headers={"User-Agent": "StreamSync capstone (Livestream Manila booking system)"},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    out = []
+    for x in r.json():
+        label = x.get("display_name") or ""
+        parts = [p.strip() for p in label.split(",")]
+        out.append({
+            "label": label,
+            "name": parts[0] if parts else label,
+            "detail": ", ".join(parts[1:4]),
+            "lat": float(x["lat"]),
+            "lng": float(x["lon"]),
+        })
+    return out
+
+
+_search_cache: dict = {}
+
+
+def search_places(query: str, limit: int = 6) -> list:
+    """Suggestions while typing (like Grab / Move It): [{label, name, detail, lat, lng}]."""
     query = (query or "").strip()
     if len(query) < 3:
         return []
-    o = office_location()
-    try:
-        if _ors_key():
-            r = httpx.get(
-                f"{ORS_GEOCODE_BASE}/autocomplete",
-                headers={"Authorization": _ors_key()},
-                params={"api_key": _ors_key(), "text": query, "boundary.country": "PH", "size": limit,
-                        "focus.point.lat": o["lat"], "focus.point.lon": o["lng"]},
-                timeout=TIMEOUT,
-            )
-            r.raise_for_status()
-            return [
-                {"label": f["properties"].get("label"), "lat": f["geometry"]["coordinates"][1],
-                 "lng": f["geometry"]["coordinates"][0]}
-                for f in r.json().get("features") or []
-            ]
-        _osm_wait()
-        r = httpx.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": query, "format": "json", "limit": limit, "countrycodes": "ph",
-                    # prefer Metro Manila and nearby provinces
-                    "viewbox": "120.6,15.2,121.6,14.0"},
-            headers={"User-Agent": "StreamSync capstone (Livestream Manila booking system)"},
-            timeout=TIMEOUT,
-        )
-        r.raise_for_status()
-        return [{"label": x.get("display_name"), "lat": float(x["lat"]), "lng": float(x["lon"])} for x in r.json()]
-    except (httpx.HTTPError, KeyError, ValueError) as e:
-        print(f"[distance] place search failed: {e!r}")
-        raise DistanceError("The map search is not reachable right now. Drag the map to your venue instead.")
+    key = query.lower()
+    if key in _search_cache:
+        return _search_cache[key]
+    results = None
+    if _ors_key():
+        try:
+            results = _search_ors(query, limit)
+        except (httpx.HTTPError, KeyError, ValueError, IndexError) as e:
+            print(f"[distance] OpenRouteService search failed, trying Nominatim: {_explain(e)}")
+    if results is None:
+        try:
+            results = _search_nominatim(query, limit)
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            print(f"[distance] place search failed: {_explain(e)}")
+            raise DistanceError("Location search is not reachable right now. Drag the map to your venue instead.")
+    if len(_search_cache) > 500:
+        _search_cache.clear()
+    _search_cache[key] = results
+    return results
 
 
 def pin_distance(lat: float, lng: float) -> dict:
@@ -316,12 +388,13 @@ def pin_distance(lat: float, lng: float) -> dict:
     if not (4.0 <= lat <= 21.5 and 116.0 <= lng <= 127.0):
         raise DistanceError("Please pin a location inside the Philippines.")
     try:
-        km, path = _route_with_path(lat, lng)
+        km, path, provider = _route_with_path(lat, lng)
     except DistanceError:
         raise
-    except (httpx.HTTPError, KeyError, ValueError) as e:
-        print(f"[distance] route failed: {e!r}")
-        raise DistanceError("The map service is not reachable right now. You can type the distance yourself.")
+    except (httpx.HTTPError, KeyError, ValueError, IndexError) as e:
+        print(f"[distance] route failed: {_explain(e)}")
+        raise DistanceError("Couldn't find a road route to that pin. Move the pin onto or near a road, "
+                            "or type the distance yourself.")
     km = round(km, 2)
     return {
         "distance_km": km,
@@ -334,5 +407,5 @@ def pin_distance(lat: float, lng: float) -> dict:
         "base_fee": BASE_FEE,
         "free_km": FREE_KM,
         "rate_per_km": RATE_PER_KM,
-        "provider": "OpenRouteService" if _ors_key() else "OpenStreetMap (OSRM)",
+        "provider": provider,
     }
