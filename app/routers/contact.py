@@ -1,20 +1,20 @@
 """
 Public "Send Us a Message" form on the Home / Contact section.
-Messages are emailed to CONTACT_INBOX (default: deiriogeneth@gmail.com) through the
-team's Gmail account (GMAIL_USER / GMAIL_APP_PASSWORD, already used for booking emails).
+Messages are emailed to CONTACT_INBOX (default: deiriogeneth@gmail.com) through
+Brevo (BREVO_API_KEY), or Gmail SMTP when Brevo isn't set up (see app/utils/mailer.py).
 Reply-To is set to the visitor's email, so pressing "Reply" in Gmail answers them directly.
 """
 import html
 import os
 import re
-import smtplib
 import threading
 import time
-from email.message import EmailMessage
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+
+from app.utils.mailer import send_mail
 
 router = APIRouter(prefix="/contact", tags=["contact"])
 
@@ -49,11 +49,6 @@ def _too_many(ip: str) -> bool:
 
 
 def _send(body: ContactMessage) -> None:
-    user = os.getenv("GMAIL_USER")
-    password = (os.getenv("GMAIL_APP_PASSWORD") or "").replace(" ", "")
-    if not user or not password:
-        raise RuntimeError("GMAIL_USER / GMAIL_APP_PASSWORD are not set in the backend .env")
-
     inbox = os.getenv("CONTACT_INBOX") or DEFAULT_INBOX
     name = f"{body.first_name} {body.last_name}".strip()
     e = html.escape
@@ -70,20 +65,15 @@ def _send(body: ContactMessage) -> None:
         "<p style='margin-top:16px;color:#999;font-size:12px'>Press Reply to answer the sender directly.</p>"
         "</div>"
     )
-
-    msg = EmailMessage()
-    msg["Subject"] = f"[StreamSync Contact] {name}" + (f" – {body.event_type}" if body.event_type else "")
-    msg["From"] = f"StreamSync Website <{user}>"
-    msg["To"] = inbox
-    msg["Reply-To"] = f"{name} <{body.email}>"
-    msg.set_content(
-        f"Name: {name}\nEmail: {body.email}\nPhone: {body.phone}\nEvent type: {body.event_type}\n\n{body.message}"
+    # Brevo (or Gmail SMTP on your laptop) - see app/utils/mailer.py
+    send_mail(
+        inbox,
+        f"[StreamSync Contact] {name}" + (f" – {body.event_type}" if body.event_type else ""),
+        html_body,
+        text=f"Name: {name}\nEmail: {body.email}\nPhone: {body.phone}\nEvent type: {body.event_type}\n\n{body.message}",
+        reply_to=(name, body.email),
+        from_name="StreamSync Website",
     )
-    msg.add_alternative(html_body, subtype="html")
-
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
-        smtp.login(user, password)
-        smtp.send_message(msg)
 
 
 @router.post("")

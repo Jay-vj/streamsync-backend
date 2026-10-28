@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from app.config import supabase
 
 NAME = "Joash Marasigan"
-EMAIL = "Staff_1@gmail.com"
+EMAIL = "Staff_1 @gmail.com"
 PASSWORD = "Gege_111104"
 SKILLS = "camera operator, livestr eam technician"
 AVAILABLE_FOR_DAYS = 60   # marks the next N days as available

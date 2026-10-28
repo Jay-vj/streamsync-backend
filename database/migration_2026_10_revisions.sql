@@ -60,6 +60,9 @@ alter table public.bookings add column if not exists cancellation_reason text;
 -- Map distance from the office to the venue (filled by the booking form).
 alter table public.bookings add column if not exists distance_km         numeric(8,2);
 alter table public.bookings add column if not exists transport_fee       numeric(12,2) default 0;
+-- The pin the client dropped on the booking form's map.
+alter table public.bookings add column if not exists venue_lat           numeric(9,6);
+alter table public.bookings add column if not exists venue_lng           numeric(9,6);
 
 create index if not exists bookings_is_archived_idx on public.bookings (is_archived);
 
