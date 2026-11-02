@@ -15,10 +15,12 @@ import calendar
 import csv
 import io
 import datetime as dt
-from typing import Callable, Dict, List, Optional
+import re
+from typing import Callable, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
 from app.config import supabase
 from app.dependencies.auth import get_current_user
@@ -449,113 +451,127 @@ def _csv(rep: dict) -> bytes:
 
 def _xlsx(rep: dict) -> bytes:
     from openpyxl import Workbook  # noqa: PLC0415
-    from openpyxl.styles import Alignment, Font, PatternFill  # noqa: PLC0415
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: PLC0415
     from openpyxl.utils import get_column_letter  # noqa: PLC0415
+
+    money_fmt = '"₱"#,##0.00'
+    red, ink, soft = "DC2626", "111111", "F6F6F8"
+    thin = Side(style="thin", color="E1E1E6")
+    cols = rep["columns"]
+    n = len(cols)
 
     wb = Workbook()
     ws = wb.active
-    ws.title = rep["title"][:31]
-    ws["A1"] = rep["title"]
-    ws["A1"].font = Font(bold=True, size=14)
-    ws["A2"] = f"Period: {rep['period_label']}"
-    ws["A3"] = f"Generated: {rep['generated_at']}"
-    head = 5
-    for i, c in enumerate(rep["columns"], start=1):
+    ws.title = re.sub(r"[\\/*?:\[\]]", "-", rep["title"])[:31]
+    ws.sheet_view.showGridLines = False
+
+    # Letterhead
+    ws["A1"] = "LIVESTREAM MANILA"
+    ws["A1"].font = Font(bold=True, size=16, color=ink)
+    ws["A2"] = "Livestream · Projector · Lights & Sounds Rental  |  444 Sta. Felicia St., Culiat, Quezon City  |  deiriogeneth@gmail.com"
+    ws["A2"].font = Font(size=9, color="78787F")
+    ws["A4"] = rep["title"]
+    ws["A4"].font = Font(bold=True, size=13, color=red)
+    ws["A5"] = f"Period: {rep['period_label']}    Generated: {rep['generated_at']}"
+    ws["A5"].font = Font(size=9, color="78787F")
+    for r in (1, 2, 4, 5):
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=max(n, 4))
+
+    # Summary as label / value pairs
+    row = 7
+    if rep["summary"]:
+        for sm in rep["summary"]:
+            ws.cell(row=row, column=1, value=sm["label"]).font = Font(size=9, color="78787F")
+            c = ws.cell(row=row, column=2, value=sm["value"])
+            c.font = Font(bold=True, size=10, color=ink)
+            if sm.get("type") == "money":
+                c.number_format = money_fmt
+            c.alignment = Alignment(horizontal="left")
+            row += 1
+        row += 1
+
+    head = row
+    for i, c in enumerate(cols, start=1):
         cell = ws.cell(row=head, column=i, value=c["label"])
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="B91C1C")
-        cell.alignment = Alignment(horizontal="center", wrap_text=True)
+        cell.font = Font(bold=True, color="FFFFFF", size=9)
+        cell.fill = PatternFill("solid", fgColor=ink)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[head].height = 22
     for ri, r in enumerate(rep["rows"], start=head + 1):
-        for ci, c in enumerate(rep["columns"], start=1):
-            v = r.get(c["key"], "")
-            cell = ws.cell(row=ri, column=ci, value=v)
+        for ci, c in enumerate(cols, start=1):
+            cell = ws.cell(row=ri, column=ci, value=r.get(c["key"], ""))
+            cell.border = Border(bottom=thin)
+            cell.font = Font(size=9, bold=(ci == 1))
+            if (ri - head) % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor=soft)
             if c["type"] == "money":
-                cell.number_format = '"PHP" #,##0.00'
-    end = head + len(rep["rows"]) + 2
-    ws.cell(row=end, column=1, value="Summary").font = Font(bold=True)
-    for i, sm in enumerate(rep["summary"], start=end + 1):
-        ws.cell(row=i, column=1, value=sm["label"])
-        cell = ws.cell(row=i, column=2, value=sm["value"])
-        if sm.get("type") == "money":
-            cell.number_format = '"PHP" #,##0.00'
+                cell.number_format = money_fmt
+            if c["type"] in ("money", "number"):
+                cell.alignment = Alignment(horizontal="right")
+    last = head + len(rep["rows"])
     if rep.get("notes"):
-        ws.cell(row=end + len(rep["summary"]) + 2, column=1, value=rep["notes"]).font = Font(italic=True)
-    for i, c in enumerate(rep["columns"], start=1):
-        width = max([len(c["label"])] + [len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:200]])
-        ws.column_dimensions[get_column_letter(i)].width = min(45, max(10, width + 2))
+        note = ws.cell(row=last + 2, column=1, value=rep["notes"])
+        note.font = Font(italic=True, size=8, color="78787F")
+    for i, c in enumerate(cols, start=1):
+        width = max([len(str(c["label"]))] + [len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:200]])
+        ws.column_dimensions[get_column_letter(i)].width = min(45, max(11, width + 3))
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width, 26)
     ws.freeze_panes = ws.cell(row=head + 1, column=1)
+    if rep["rows"]:
+        ws.auto_filter.ref = f"A{head}:{get_column_letter(n)}{last}"
+    ws.page_setup.orientation = "landscape" if n > 6 else "portrait"
+    ws.page_setup.fitToWidth = 1
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
 
 
 def _pdf(rep: dict) -> bytes:
-    from fpdf import FPDF  # noqa: PLC0415
-
-    def t(v):
-        return str(v if v is not None else "").encode("latin-1", "replace").decode("latin-1")
+    """Branded report: letterhead, period, KPI boxes, table, notes, page numbers."""
+    from app.services.pdf_brand import MUTED, BrandPDF, peso  # noqa: PLC0415
 
     cols = rep["columns"]
-    pdf = FPDF(orientation="L" if len(cols) > 6 else "P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=12)
+    pdf = BrandPDF(rep["title"], rep["period_label"], orientation="L" if len(cols) > 6 else "P")
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 9, t(rep["title"]), new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 9)
-    pdf.set_text_color(100, 100, 100)
-    pdf.cell(0, 5, t(f"Livestream Manila - StreamSync | Period: {rep['period_label']} | Generated {rep['generated_at']}"),
-             new_x="LMARGIN", new_y="NEXT")
-    pdf.set_text_color(0, 0, 0)
-    pdf.ln(3)
+    W = pdf.content_w
 
-    # Summary boxes
-    pdf.set_font("Helvetica", "", 9)
-    for sm in rep["summary"]:
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(70, 5, t(sm["label"]))
-        pdf.set_font("Helvetica", "", 9)
-        pdf.cell(0, 5, t(_cell(sm["value"], sm.get("type", "text"))), new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(3)
+    pdf.font("X", 16, (17, 17, 17))
+    pdf.cell(0, 8, pdf.txt(rep["title"]))
+    pdf.ln(8.5)
+    pdf.font("", 8.4, MUTED)
+    pdf.cell(0, 4.6, pdf.txt(f"Period: {rep['period_label']}   ·   Generated {rep['generated_at']}"))
+    pdf.ln(8)
 
-    # Column widths proportional to content
-    usable = pdf.w - pdf.l_margin - pdf.r_margin
-    lens = [max(len(c["label"]), *[len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:100]] or [4])
-            for c in cols]
-    lens = [min(max(l, 4), 40) for l in lens]
-    widths = [usable * l / sum(lens) for l in lens]
+    def fmt(value, kind):
+        if kind == "money":
+            return peso(value)
+        if kind == "number" and isinstance(value, (int, float)):
+            return f"{value:,}" if isinstance(value, int) else f"{value:,.1f}"
+        return "" if value is None else str(value)
 
-    def header():
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.set_fill_color(185, 28, 28)
-        pdf.set_text_color(255, 255, 255)
-        for c, w in zip(cols, widths):
-            pdf.cell(w, 7, t(c["label"]), border=1, fill=True, align="C")
-        pdf.ln()
-        pdf.set_text_color(0, 0, 0)
-        pdf.set_font("Helvetica", "", 8)
+    pdf.stat_boxes([(sm["label"], fmt(sm["value"], sm.get("type", "text"))) for sm in rep["summary"]],
+                   per_row=min(4, max(1, len(rep["summary"]))) if len(cols) <= 6 else min(6, len(rep["summary"])))
 
-    header()
-    fill = False
-    for r in rep["rows"]:
-        if pdf.get_y() > pdf.h - 18:
-            pdf.add_page()
-            header()
-        pdf.set_fill_color(245, 245, 245)
-        for c, w in zip(cols, widths):
-            text = _cell(r.get(c["key"]), c["type"])
-            max_chars = max(3, int(w / 1.7))
-            if len(text) > max_chars:
-                text = text[: max_chars - 2] + ".."
-            pdf.cell(w, 6, t(text), border=1, fill=fill,
-                     align="R" if c["type"] in ("money", "number") else "L")
-        pdf.ln()
-        fill = not fill
-    if not rep["rows"]:
-        pdf.cell(0, 8, "No records in this period.", new_x="LMARGIN", new_y="NEXT")
+    # Column widths in proportion to their content, then scaled to the page
+    sample = rep["rows"][:150]
+    lens = []
+    for c in cols:
+        longest = max([len(c["label"])] + [len(fmt(r.get(c["key"]), c["type"])) for r in sample])
+        lens.append(min(max(longest, 5), 38))
+    widths = [W * n / sum(lens) for n in lens]
+    aligns = ["R" if c["type"] in ("money", "number") else "L" for c in cols]
+    pdf.table(
+        [c["label"] for c in cols],
+        [[fmt(r.get(c["key"]), c["type"]) for c in cols] for r in rep["rows"]],
+        widths=widths,
+        aligns=aligns,
+        font_size=7.6 if len(cols) > 6 else 8.2,
+        row_h=6.6,
+    )
     if rep.get("notes"):
         pdf.ln(3)
-        pdf.set_font("Helvetica", "I", 8)
-        pdf.multi_cell(0, 4, t(rep["notes"]))
+        pdf.font("I", 7.4, MUTED)
+        pdf.multi_cell(W, 3.8, pdf.txt(rep["notes"]), align="L")
     return bytes(pdf.output())
 
 
@@ -564,6 +580,53 @@ EXPORTERS = {
     "xlsx": (_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
     "pdf": (_pdf, "application/pdf", "pdf"),
 }
+
+
+class ExportColumn(BaseModel):
+    key: str
+    label: str
+    type: str = "text"   # text | number | money
+
+
+class ExportSummary(BaseModel):
+    label: str
+    value: Union[float, int, str, None] = None
+    type: str = "text"
+
+
+class ExportTableBody(BaseModel):
+    title: str = Field(..., max_length=120)
+    subtitle: str = Field("", max_length=200)
+    columns: List[ExportColumn] = Field(..., min_length=1, max_length=20)
+    rows: List[dict] = Field(default_factory=list, max_length=5000)
+    summary: List[ExportSummary] = Field(default_factory=list, max_length=8)
+    notes: str = Field("", max_length=600)
+    format: str = "pdf"
+
+
+@router.post("/export-table")
+def export_table(body: ExportTableBody, user=Depends(get_current_user)):
+    """Turn any table on an admin page (Billing, Analytics...) into a branded PDF, Excel or CSV."""
+    _require_admin(user)
+    if body.format not in EXPORTERS:
+        raise HTTPException(status_code=400, detail="format must be pdf, xlsx or csv")
+    rep = _report(
+        body.title,
+        body.subtitle or dt.datetime.now(PHT).strftime("As of %B %d, %Y"),
+        [c.model_dump() for c in body.columns],
+        body.rows,
+        [sm.model_dump() for sm in body.summary],
+        body.notes,
+    )
+    fn, media, ext = EXPORTERS[body.format]
+    try:
+        content = fn(rep)
+    except ImportError:
+        raise HTTPException(status_code=500, detail="Excel export needs openpyxl: run pip install openpyxl")
+    slug = re.sub(r"[^a-z0-9]+", "-", body.title.lower()).strip("-") or "export"
+    filename = f"StreamSync-{slug}-{_today().isoformat()}.{ext}"
+    return Response(content=content, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.get("/{report}/export")

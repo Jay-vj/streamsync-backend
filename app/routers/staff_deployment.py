@@ -15,6 +15,22 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
+KNOWN_ROLES = (
+    "Technical Director", "Camera Operator", "Video Switcher Operator", "Livestream Technician",
+    "Audio Engineer", "Lighting Technician", "Projector / AV Technician", "Stage Manager",
+    "Production Assistant", "Logistics & Equipment Handler",
+)
+
+
+def _main_role(skills) -> str:
+    """'camera operator, gimbal shooting' -> 'Camera Operator'."""
+    first = (skills or "").split(",")[0].strip()
+    for role in KNOWN_ROLES:
+        if role.lower() == first.lower():
+            return role
+    return first.title() if first else "Event Crew"
+
+
 class AssignStaffRequest(BaseModel):
     staff_ids: List[str]  # one or more staff uuids to assign
     role_assigned: Optional[str] = None  # e.g. "camera operator" — optional label
@@ -84,6 +100,7 @@ def get_staff_suggestions(booking_id: int, user=Depends(get_current_user)):
             "staff_id": s["id"],
             "name": names_by_id.get(s["id"], "Unknown"),
             "skills": s["skills"],
+            "role": _main_role(s["skills"]),
         }
         for s in staff_rows.data
     ]
@@ -145,11 +162,18 @@ def assign_staff(booking_id: int, assignment: AssignStaffRequest, user=Depends(g
     if booking.data[0]["status"] in ("cancelled", "declined"):
         raise HTTPException(status_code=409, detail="You can't assign staff to a cancelled or declined booking")
 
+    # With no role typed in, each person is assigned their main role (the first
+    # item in their skills), so payroll uses the right rate for them.
+    main_roles = {}
+    if not assignment.role_assigned and assignment.staff_ids:
+        for row in supabase.table("staff").select("id, skills").in_("id", assignment.staff_ids).execute().data or []:
+            main_roles[row["id"]] = _main_role(row.get("skills"))
+
     rows = [
         {
             "booking_id": booking_id,
             "staff_id": sid,
-            "role_assigned": assignment.role_assigned,
+            "role_assigned": assignment.role_assigned or main_roles.get(sid),
             "status": "assigned",
             "assigned_at": datetime.utcnow().isoformat(),
         }
@@ -193,7 +217,8 @@ def get_all_staff(user=Depends(get_current_user)):
     names_by_id = {u["id"]: u["name"] for u in users_rows.data}
 
     return [
-        {"id": s["id"], "name": names_by_id.get(s["id"], "Unknown"), "skills": s["skills"]}
+        {"id": s["id"], "name": names_by_id.get(s["id"], "Unknown"), "skills": s["skills"],
+         "role": _main_role(s["skills"])}
         for s in staff_rows.data
     ]
 

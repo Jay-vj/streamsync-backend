@@ -55,11 +55,12 @@ def booking_contract_data(booking: dict, client_name: Optional[str] = None,
         .data
         or []
     )
-    if client_name is None or client_email is None:
-        u = supabase.table("users").select("name, email").eq("id", booking.get("client_id")).execute().data
-        if u:
-            client_name = client_name or u[0].get("name")
-            client_email = client_email or u[0].get("email")
+    client_phone = None
+    u = supabase.table("users").select("name, email, phone").eq("id", booking.get("client_id")).execute().data
+    if u:
+        client_name = client_name or u[0].get("name")
+        client_email = client_email or u[0].get("email")
+        client_phone = u[0].get("phone")
 
     total = float(booking.get("total_amount") or 0)
     transport = float(booking.get("transport_fee") or 0)
@@ -70,7 +71,7 @@ def booking_contract_data(booking: dict, client_name: Optional[str] = None,
     try:
         ts = datetime.fromisoformat(str(booking.get("created_at")).replace("Z", "+00:00"))
         ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-        accepted = ts.astimezone(PHT).strftime("%B %d, %Y %I:%M %p") + " (PHT)"
+        accepted = ts.astimezone(PHT).strftime("%B %d, %Y, %I:%M %p").replace(" 0", " ") + " (PHT)"
     except (TypeError, ValueError):
         pass
 
@@ -78,6 +79,7 @@ def booking_contract_data(booking: dict, client_name: Optional[str] = None,
         "booking_ref": f"BK-{booking['id']}",
         "client_name": client_name or "Client",
         "client_email": client_email,
+        "client_phone": client_phone,
         "event_name": booking.get("event_name"),
         "event_type": str(booking.get("event_type") or "").title(),
         "event_date": booking.get("event_date"),
@@ -99,7 +101,7 @@ def booking_contract_data(booking: dict, client_name: Optional[str] = None,
         "balance_amount": round(total - down, 2),
         "amount_paid": _verified_paid(booking["id"]),
         "accepted_at": accepted,
-        "generated_at": datetime.now(PHT).strftime("%B %d, %Y %I:%M %p") + " (PHT)",
+        "generated_at": datetime.now(PHT).strftime("%B %d, %Y, %I:%M %p").replace(" 0", " ") + " (PHT)",
     }
 
 
