@@ -4,7 +4,8 @@ Adds 22 staff accounts, covering every role Livestream Manila deploys for an eve
 Run ONCE from the backend folder with the venv active:
     python seed_staff_roles.py
 
-Safe to run again: anyone whose email already exists is skipped.
+Safe to run again: existing accounts are repaired instead of duplicated
+(password reset to the one below, email confirmed, staff role, missing rows added).
 Each staff member gets:
   - a login (Supabase Auth, email already confirmed, role = staff)
   - a users row + staff row (skills = their role first, so AI staff suggestions match)
@@ -119,44 +120,70 @@ def _insert_availability(rows: list) -> None:
         supabase.table("staff_availability").insert(simple).execute()
 
 
-def seed() -> None:
-    existing = {
-        (u["email"] or "").lower()
-        for u in (supabase.table("users").select("email").eq("role", "staff").execute().data or [])
+def _find_auth_user(email: str):
+    """The existing login (Supabase Auth user) with this email, or None."""
+    page = 1
+    while True:
+        res = supabase.auth.admin.list_users(page=page, per_page=1000)
+        batch = res if isinstance(res, list) else getattr(res, "users", [])
+        for u in batch:
+            if (u.email or "").lower() == email:
+                return u
+        if len(batch) < 1000:
+            return None
+        page += 1
+
+
+def _ensure_login(name: str, email: str) -> str:
+    """Create the login, or repair an existing one (same password, email confirmed,
+    staff role). Returns the user id."""
+    attrs = {
+        "email": email,
+        "password": PASSWORD,
+        "email_confirm": True,
+        "user_metadata": {"role": "staff", "name": name},
+        "app_metadata": {"role": "staff"},
     }
-    created = skipped = 0
+    existing = _find_auth_user(email)
+    if existing:
+        supabase.auth.admin.update_user_by_id(str(existing.id), {k: v for k, v in attrs.items() if k != "email"})
+        return str(existing.id)
+    res = supabase.auth.admin.create_user(attrs)
+    return str((getattr(res, "user", None) or res).id)
+
+
+def seed() -> None:
+    created = repaired = 0
 
     for name, role, extra_skills, day_off in STAFF:
         email = _email(name)
-        if email in existing:
-            skipped += 1
-            print(f"skip  {email} (already exists)")
-            continue
+        had_login = _find_auth_user(email) is not None
+        user_id = _ensure_login(name, email)
 
-        res = supabase.auth.admin.create_user({
-            "email": email,
-            "password": PASSWORD,
-            "email_confirm": True,
-            "user_metadata": {"role": "staff", "name": name},
-            "app_metadata": {"role": "staff"},
-        })
-        user_id = str((getattr(res, "user", None) or res).id)
-        try:
-            supabase.table("users").insert(
-                {"id": user_id, "name": name, "email": email, "role": "staff"}
-            ).execute()
-            supabase.table("staff").insert(
-                {"id": user_id, "skills": f"{role.lower()}, {extra_skills}"}
-            ).execute()
+        # users + staff rows (upsert = add if missing, fix if already there)
+        supabase.table("users").upsert(
+            {"id": user_id, "name": name, "email": email, "role": "staff"}, on_conflict="id"
+        ).execute()
+        supabase.table("staff").upsert(
+            {"id": user_id, "skills": f"{role.lower()}, {extra_skills}"}, on_conflict="id"
+        ).execute()
+
+        has_availability = (
+            supabase.table("staff_availability").select("staff_id").eq("staff_id", user_id).limit(1).execute().data
+        )
+        if not has_availability:
             _insert_availability(_availability_rows(user_id, day_off))
-        except Exception:
-            supabase.auth.admin.delete_user(user_id)  # roll back so a re-run starts clean
-            raise
-        created += 1
-        print(f"added {role:<30} {name:<22} {email}")
+
+        if had_login:
+            repaired += 1
+            print(f"ok    {role:<30} {name:<22} {email}  (password reset)")
+        else:
+            created += 1
+            print(f"added {role:<30} {name:<22} {email}")
 
     _add_pay_rates()
-    print(f"\nDone: {created} staff added, {skipped} skipped. Password for all: {PASSWORD}")
+    print(f"\nDone: {created} new, {repaired} existing accounts checked and fixed.")
+    print(f"Log in with any of the emails above and the password: {PASSWORD}")
 
 
 if __name__ == "__main__":
