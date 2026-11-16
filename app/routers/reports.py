@@ -1,5 +1,5 @@
 """
-Admin reports (revision 5). One endpoint per report, each filterable by period:
+Admin reports (revision 6). One endpoint per report, each filterable by period:
 
   GET /reports/{report}?period=quarterly&year=2026&quarter=3
   GET /reports/{report}?period=yearly&year=2025
@@ -16,6 +16,7 @@ import csv
 import io
 import datetime as dt
 import re
+import traceback
 from typing import Callable, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -413,7 +414,7 @@ def _build(report: str, period: str, year, quarter, start, end) -> dict:
     except HTTPException:
         raise
     except Exception as ex:  # noqa: BLE001
-        print(f"[reports] {report} failed: {ex!r}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Could not build the report: {ex}")
 
 
@@ -453,6 +454,7 @@ def _xlsx(rep: dict) -> bytes:
     from openpyxl import Workbook  # noqa: PLC0415
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: PLC0415
     from openpyxl.utils import get_column_letter  # noqa: PLC0415
+    from openpyxl.worksheet.properties import PageSetupProperties  # noqa: PLC0415
 
     money_fmt = '"₱"#,##0.00'
     red, ink, soft = "DC2626", "111111", "F6F6F8"
@@ -515,12 +517,14 @@ def _xlsx(rep: dict) -> bytes:
     for i, c in enumerate(cols, start=1):
         width = max([len(str(c["label"]))] + [len(_cell(r.get(c["key"]), c["type"])) for r in rep["rows"][:200]])
         ws.column_dimensions[get_column_letter(i)].width = min(45, max(11, width + 3))
-    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width, 26)
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 26)
     ws.freeze_panes = ws.cell(row=head + 1, column=1)
     if rep["rows"]:
         ws.auto_filter.ref = f"A{head}:{get_column_letter(n)}{last}"
     ws.page_setup.orientation = "landscape" if n > 6 else "portrait"
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
     ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
@@ -549,8 +553,10 @@ def _pdf(rep: dict) -> bytes:
             return f"{value:,}" if isinstance(value, int) else f"{value:,.1f}"
         return "" if value is None else str(value)
 
-    pdf.stat_boxes([(sm["label"], fmt(sm["value"], sm.get("type", "text"))) for sm in rep["summary"]],
-                   per_row=min(4, max(1, len(rep["summary"]))) if len(cols) <= 6 else min(6, len(rep["summary"])))
+    if rep["summary"]:
+        per_row = max(1, min(4 if len(cols) <= 6 else 6, len(rep["summary"])))
+        pdf.stat_boxes([(sm["label"], fmt(sm["value"], sm.get("type", "text"))) for sm in rep["summary"]],
+                       per_row=per_row)
 
     # Column widths in proportion to their content, then scaled to the page
     sample = rep["rows"][:150]
@@ -580,6 +586,31 @@ EXPORTERS = {
     "xlsx": (_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
     "pdf": (_pdf, "application/pdf", "pdf"),
 }
+
+
+def _export_response(rep: dict, fmt: str, filename: str) -> Response:
+    """Build the file. Any failure becomes a readable JSON error (never a bare 500)."""
+    fn, media, _ = EXPORTERS[fmt]
+    try:
+        content = fn(rep)
+    except ImportError as ex:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Missing Python package for {fmt.upper()} export: {ex.name or ex}. "
+                   f"Install it with pip, then restart the server.",
+        )
+    except Exception as ex:  # noqa: BLE001
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Could not build the {fmt.upper()} file: {ex}")
+    return Response(
+        content=content,
+        media_type=media,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
 
 
 class ExportColumn(BaseModel):
@@ -618,15 +649,9 @@ def export_table(body: ExportTableBody, user=Depends(get_current_user)):
         [sm.model_dump() for sm in body.summary],
         body.notes,
     )
-    fn, media, ext = EXPORTERS[body.format]
-    try:
-        content = fn(rep)
-    except ImportError:
-        raise HTTPException(status_code=500, detail="Excel export needs openpyxl: run pip install openpyxl")
     slug = re.sub(r"[^a-z0-9]+", "-", body.title.lower()).strip("-") or "export"
-    filename = f"StreamSync-{slug}-{_today().isoformat()}.{ext}"
-    return Response(content=content, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    ext = EXPORTERS[body.format][2]
+    return _export_response(rep, body.format, f"StreamSync-{slug}-{_today().isoformat()}.{ext}")
 
 
 @router.get("/{report}/export")
@@ -644,14 +669,8 @@ def export_report(
     if format not in EXPORTERS:
         raise HTTPException(status_code=400, detail="format must be pdf, xlsx or csv")
     rep = _build(report, period, year, quarter, start, end)
-    fn, media, ext = EXPORTERS[format]
-    try:
-        content = fn(rep)
-    except ImportError:
-        raise HTTPException(status_code=500, detail="Excel export needs openpyxl: run pip install openpyxl")
-    filename = f"StreamSync-{report}-{_today().isoformat()}.{ext}"
-    return Response(content=content, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    ext = EXPORTERS[format][2]
+    return _export_response(rep, format, f"StreamSync-{report}-{_today().isoformat()}.{ext}")
 
 
 @router.get("/{report}")
