@@ -41,29 +41,29 @@ ROLE_RATES = {
 
 # name, role (first skill = main role), other skills, weekday off (0 = Monday ... 6 = Sunday)
 STAFF = [
-    ("Ramon Villanueva", "Technical Director", "show calling, TriCaster TC1 operation, multicam direction, crew lead", 0),
-    ("Katrina Dela Rosa", "Technical Director", "vMix and OBS production, live graphics, hybrid event direction", 3),
+    ("Carlo Garcia, "Technical Director", "show calling, TriCaster TC1 operation, multicam direction, crew lead", 0),
+    ("Xymei Crisostomo", "Technical Director", "vMix and OBS production, live graphics, hybrid event direction", 3),
 
-    ("Paolo Mendoza", "Camera Operator", "PTZ camera control, Sony PXW-Z90, framing and focus pulling", 1),
-    ("Angelica Bautista", "Camera Operator", "handheld and gimbal shooting, wedding coverage, Obsbot tracking", 2),
-    ("Jerome Castillo", "Camera Operator", "tripod and jib operation, concert coverage, camera rigging", 4),
+    ("Dustin Domingsil", "Camera Operator", "PTZ camera control, Sony PXW-Z90, framing and focus pulling", 1),
+    ("Romar Legardo", "Camera Operator", "handheld and gimbal shooting, wedding coverage, Obsbot tracking", 2),
+    ("Aldwin Lucero", "Camera Operator", "tripod and jib operation, concert coverage, camera rigging", 4),
     ("Bianca Soriano", "Camera Operator", "roaming camera, interviews, corporate events", 6),
 
-    ("Miguel Navarro", "Video Switcher Operator", "Roland V-1HD and XS-1HD switching, Blackmagic ATEM, lower thirds", 5),
-    ("Trisha Gonzales", "Video Switcher Operator", "TriCaster NC1 IO, replays, graphics playout, recording", 0),
+    ("JM Arboleda", "Video Switcher Operator", "Roland V-1HD and XS-1HD switching, Blackmagic ATEM, lower thirds", 5),
+    ("Aljim Dangilan", "Video Switcher Operator", "TriCaster NC1 IO, replays, graphics playout, recording", 0),
 
-    ("Carlo Ramos", "Livestream Technician", "streaming encoders, Facebook Live and YouTube Live setup, bonded internet, NDI", 2),
-    ("Denise Aquino", "Livestream Technician", "Zoom and webinar hosting, stream monitoring, network troubleshooting", 4),
+    ("Xen Asis", "Livestream Technician", "streaming encoders, Facebook Live and YouTube Live setup, bonded internet, NDI", 2),
+    ("Gabrielle Garcia", "Livestream Technician", "Zoom and webinar hosting, stream monitoring, network troubleshooting", 4),
 
-    ("Mark Anthony Reyes", "Audio Engineer", "Yamaha DM3 mixing, front-of-house sound, QSC speaker setup", 1),
-    ("Jasmine Tolentino", "Audio Engineer", "wireless mic coordination, livestream audio feed, recording", 3),
+    ("Joash Marasigan", "Audio Engineer", "Yamaha DM3 mixing, front-of-house sound, QSC speaker setup", 1),
+    ("Bethoven Fran", "Audio Engineer", "wireless mic coordination, livestream audio feed, recording", 3),
     ("Renz Manalo", "Audio Engineer", "monitor mixing, band and concert sound, audio troubleshooting", 6),
 
-    ("Dennis Pascual", "Lighting Technician", "Tiger Touch lighting console, DMX programming, stage lighting design", 2),
-    ("Kristine Ocampo", "Lighting Technician", "LED par and bar light setup, event ambience lighting, truss rigging", 5),
+    ("Frodolfre Lazo", "Lighting Technician", "Tiger Touch lighting console, DMX programming, stage lighting design", 2),
+    ("Huey Pastores", "Lighting Technician", "LED par and bar light setup, event ambience lighting, truss rigging", 5),
     ("Arnel Santiago", "Lighting Technician", "follow spots, power distribution, lighting maintenance", 0),
 
-    ("Lorenzo Cruz", "Projector / AV Technician", "Epson projector setup, screen alignment, presentation switching", 1),
+    ("Jana Ofiaza", "Projector / AV Technician", "Epson projector setup, screen alignment, presentation switching", 1),
     ("Abigail Fernandez", "Projector / AV Technician", "LED wall and TV display setup, clicker and confidence monitors", 4),
 
     ("Patricia Lim", "Stage Manager", "event flow and cue coordination, client liaison, program timing", 3),
@@ -71,7 +71,7 @@ STAFF = [
     ("John Paul Garcia", "Production Assistant", "cable management, setup and teardown, crew support", 5),
     ("Nicole Valdez", "Production Assistant", "client coordination, equipment checklists, QR check-in support", 6),
 
-    ("Rodel Mercado", "Logistics & Equipment Handler", "equipment loading, vehicle deployment, inventory checkout and return", 0),
+    ("Joy Garcia", "Logistics & Equipment Handler", "equipment loading, vehicle deployment, inventory checkout and return", 0),
 ]
 
 
