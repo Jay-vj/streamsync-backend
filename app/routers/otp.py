@@ -52,8 +52,9 @@ def parse_ts(value: str) -> datetime:
 @router.post("/send")
 async def send_otp(body: SendBody):
     api_key = os.getenv("UNISMS_SECRET_KEY")
-    sender_id = os.getenv("UNISMS_SENDER_ID")
-    if not api_key or not sender_id:
+    # Optional: without an approved sender ID, UniSMS sends from its default sender.
+    sender_id = (os.getenv("UNISMS_SENDER_ID") or "").strip()
+    if not api_key:
         raise HTTPException(500, "SMS service is not configured")
 
     phone = normalize_ph(body.phone)
@@ -89,8 +90,9 @@ async def send_otp(body: SendBody):
     payload = {
         "recipient": phone,
         "content": f"Your StreamSync verification code is {code}. Valid for {OTP_TTL_MINUTES} minutes. Do not share it.",
-        "sender_id": sender_id,
     }
+    if sender_id:
+        payload["sender_id"] = sender_id
 
     # If the SMS fails, remove the row so the user can retry without waiting out the cooldown
     try:
