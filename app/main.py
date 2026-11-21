@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 
+
 from app.config import supabase  # noqa: F401  (loads .env and creates the Supabase client at startup)
 from app.dependencies.auth import get_current_user
 from app.services.arima_forecast import warm_up as warm_up_arima
@@ -28,6 +29,7 @@ from app.routers import (
     reports,
     staff_deployment,
     staff_portal,
+    promos,
 )
 
 EXPIRY_INTERVAL_SECONDS = 600  # check for unpaid, expired bookings every 10 minutes
@@ -109,7 +111,7 @@ app.include_router(admin_users.router)
 app.include_router(analytics.router)
 app.include_router(contact.router)
 app.include_router(reports.router)
-
+app.include_router(promos.router)
 
 @app.get("/health")
 def health_check():

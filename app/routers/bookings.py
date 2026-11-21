@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timedelta, timezone
 from app.services.booking_notification import send_approval_email, booking_contract_data
+from app.routers.promos import check_promo
 from app.services.distance import (
     DistanceError,
     office_location,
@@ -115,6 +116,8 @@ class BookingCreate(BaseModel):
     distance_km: Optional[float] = Field(None, ge=0, le=2000)   # from the map lookup on the form
     venue_lat: Optional[float] = Field(None, ge=-90, le=90)     # the pin the client dropped
     venue_lng: Optional[float] = Field(None, ge=-180, le=180)
+    promo_code: Optional[str] = None
+    quote_subtotal: Optional[float] = Field(None, ge=0)   # hardware + services total shown on the form
 
 
 def resolve_equipment_names(requested: List[str]) -> List[str]:
@@ -315,8 +318,19 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
     # FR-06 Automated Billing & Payment: compute the quote before insert,
     # applying the loyalty discount (if any) from the check above.
     quote = compute_quote(booking.equipment, booking.distance_km)
-    discount = round(quote["subtotal"] * loyalty_pct / 100, 2) if loyalty_pct > 0 else 0.0
-    quote_total = quote["subtotal"] - discount
+    # The server rate card only knows the 3 old package names, so use the form's
+    # hardware/services total when it's higher.
+    hardware = max(quote["equipment"], booking.quote_subtotal or 0.0)
+    subtotal = hardware + quote["transport_fee"]
+    discount = round(hardware * loyalty_pct / 100, 2) if loyalty_pct > 0 else 0.0
+
+    # Promo: re-validated here, so a tampered form can't fake it.
+    promo_row, promo_discount = None, 0.0
+    if booking.promo_code:
+        promo_row, promo_discount = check_promo(booking.promo_code, hardware, booking.start_date)
+        promo_discount = round(min(promo_discount, max(0.0, hardware - discount)), 2)
+
+    quote_total = max(0.0, subtotal - discount - promo_discount)
 
     candidate_names = resolve_equipment_names(booking.equipment)
 
@@ -360,6 +374,8 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
     notes_parts = []
     if booking.special_notes:
         notes_parts.append(booking.special_notes)
+    if promo_row:
+        notes_parts.append(f"🏷️ Promo {promo_row['code']} applied: -₱{promo_discount:,.2f}")
     if booking.services:
         notes_parts.append(f"Requested services: {', '.join(booking.services)}")
     if unmatched:
@@ -385,9 +401,11 @@ def create_booking(booking: BookingCreate, user=Depends(get_current_user)):
         "end_time": _normalize_time(booking.end_time),
         "venue": booking.venue,
         "notes": combined_notes,
-        "subtotal": quote["subtotal"],
-        "discount_applied": discount,
+        "subtotal": subtotal,
+        "discount_applied": discount + promo_discount,
         "total_amount": quote_total,
+        "promo_code": promo_row["code"] if promo_row else None,
+        "promo_discount": promo_discount,
         "distance_km": booking.distance_km,
         "transport_fee": quote["transport_fee"],
         "created_at": datetime.utcnow().isoformat(),
