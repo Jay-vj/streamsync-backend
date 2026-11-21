@@ -41,7 +41,7 @@ ROLE_RATES = {
 
 # name, role (first skill = main role), other skills, weekday off (0 = Monday ... 6 = Sunday)
 STAFF = [
-    ("Carlo Garcia, "Technical Director", "show calling, TriCaster TC1 operation, multicam direction, crew lead", 0),
+    ("Carlo Garcia", "Technical Director", "show calling, TriCaster TC1 operation, multicam direction, crew lead", 0),
     ("Xymei Crisostomo", "Technical Director", "vMix and OBS production, live graphics, hybrid event direction", 3),
 
     ("Dustin Domingsil", "Camera Operator", "PTZ camera control, Sony PXW-Z90, framing and focus pulling", 1),
