@@ -13,7 +13,7 @@ from app.config import supabase
 
 router = APIRouter(prefix="/otp", tags=["otp"])
 
-UNISMS_URL = "https://unismsapi.com/api/sms"
+IPROGSMS_URL = "https://sms.iprogtech.com/api/v1/sms_messages"
 OTP_TTL_MINUTES = 5
 RESEND_COOLDOWN_SECONDS = 60
 MAX_ATTEMPTS = 5
@@ -51,10 +51,8 @@ def parse_ts(value: str) -> datetime:
 
 @router.post("/send")
 async def send_otp(body: SendBody):
-    api_key = os.getenv("UNISMS_SECRET_KEY")
-    # Optional: without an approved sender ID, UniSMS sends from its default sender.
-    sender_id = (os.getenv("UNISMS_SENDER_ID") or "").strip()
-    if not api_key:
+    api_token = os.getenv("IPROGSMS_API_TOKEN")
+    if not api_token:
         raise HTTPException(500, "SMS service is not configured")
 
     phone = normalize_ph(body.phone)
@@ -88,24 +86,29 @@ async def send_otp(body: SendBody):
     row_id = inserted[0]["id"]
 
     payload = {
-        "recipient": phone,
-        "content": f"Your StreamSync verification code is {code}. Valid for {OTP_TTL_MINUTES} minutes. Do not share it.",
+        "api_token": api_token,
+        "phone_number": phone.lstrip("+"),   # 639XXXXXXXXX
+        "message": f"Your StreamSync verification code is {code}. Valid for {OTP_TTL_MINUTES} minutes. Do not share it.",
     }
-    if sender_id:
-        payload["sender_id"] = sender_id
 
     # If the SMS fails, remove the row so the user can retry without waiting out the cooldown
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.post(UNISMS_URL, auth=(api_key, ""), json=payload)
+            r = await client.post(IPROGSMS_URL, json=payload)
     except httpx.HTTPError as exc:
         supabase.table("otp_codes").delete().eq("id", row_id).execute()
-        print("UniSMS request failed:", exc)
+        print("IPROG SMS request failed:", exc)
         raise HTTPException(502, "Could not reach the SMS service")
 
-    if r.status_code >= 400:
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+
+    ok = r.status_code < 400 and data.get("status") in (200, "200", "success")
+    if not ok:
         supabase.table("otp_codes").delete().eq("id", row_id).execute()
-        print("UniSMS error:", r.status_code, r.text)
+        print("IPROG SMS error:", r.status_code, r.text)
         raise HTTPException(502, "Failed to send SMS")
 
     return {"sent": True}
