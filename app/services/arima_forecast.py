@@ -1,15 +1,27 @@
 """ ARIMA predictive analytics module
 
 Data sources, combined into one monthly booking-count series:
-1. Historical quotation dataset (data/Quotation_Datasets.csv), one event per quotation_ref.
-2. Successful bookings recorded in StreamSync itself, so every new successful event 
+1. Historical quotation dataset (data/StreamSync_Datasets.csv), one event per quotation_ref.
+   Every quotation is used:
+        - dated quotations in months that are already over  -> training history
+        - dated quotations in the current or future months -> "already booked" next to the forecast
+        - undated quotations (no event_date)                -> equipment-category shares and totals
+          (they cannot be placed on a month, so they cannot be part of a time series)
+2. Monthly equipment totals per category (data/StreamSync_Monthly_Category.csv): units borrowed and
+   number of events per category per month. Used to forecast equipment units per category.
+   Months the file does not cover are filled from the quotation line items, so no quotation is lost.
+3. Successful bookings recorded in StreamSync itself, so every new successful event
    feeds the model automatically. "Successful" means:
         - status == "completed", or
         - status in ("approved", "ongoing") AND the downpayment is verified (loyalty_counted = true).
 
-Model: 
+Event types are taken exactly as they appear in the dataset (no "Other" bucket). Every event type
+gets its own forecast, and a new event type added to the dataset appears automatically.
+
+Model:
 - monthly (season 12): drives the chart and month-by-month planning
 - quarterly totals (season 4): the headline accuracy figure
+- monthly units per equipment category: the equipment demand outlook
 
 Accuracy (MAPE, target < 15%) uses a rolling-origin back-test: the model is refitted at
 several past cut-off points and scored on the periods that followed, instead of one test
@@ -21,15 +33,16 @@ and saved to the demand_forecasts table.
 
 """
 
-import hashlib 
+import hashlib
 import json
 import os
-import threading 
+import re
+import threading
 import time
 import warnings
 
 from datetime import date, datetime, timezone
-from itertools import product 
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -45,45 +58,53 @@ Q_HORIZON = 2                   # QUARTERS TO FORECAST (SAME TO 6 MONTHS)
 Q_SEASON = 4                    # QUARTERLY DATA, YEARLY SEASONALITY
 BACKTEST_ORIGINS = 6            # NUMBER OF ROLLING BACK-TEST CUT-OFFS
 MONTHLY_ORIGIN_SPACING = 3      # MONTHLY CUT-OFFS ARE 3 MONTHS APART
-MAPE_TARGET = 15.0              # MANUSCRIPT SUCCESS CRITERION 
+MAPE_TARGET = 15.0              # MANUSCRIPT SUCCESS CRITERION
 INTERVAL_ALPHA = 0.2            # 80% PREDICTION INTERVAL SHOWN ON THE DASHBOARD
 HISTORY_MONTHS = None           # None = train on all the quotations provided; a number = only the most recent N months
-MODEL_VERSION = 4               # bump this after changing the model code, so the saved forecast is refitted
+MODEL_VERSION = 7               # bump this after changing the model code, so the saved forecast is refitted
 
+_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
-DATASET_PATH = Path(
-    os.getenv("ARIMA_DATASET_PATH")
-    or Path(__file__).resolve().parents[2] /"data" / "Quotation_Datasets.csv"
+DATASET_PATH = Path(os.getenv("ARIMA_DATASET_PATH") or _DATA_DIR / "Quotation_Datasets.csv")
+MONTHLY_CATEGORY_PATH = Path(
+    os.getenv("ARIMA_MONTHLY_CATEGORY_PATH") or DATASET_PATH.parent / "StreamSync_Monthly_Category.csv"
 )
 
-#Dataset event types -> the system's event_type enum (wedding, corporate, concert, birthday, conference, other)
-DATASET_EVENT_TYPE_MAP = {
-    "Corporate Event" : "corporate", 
-    "Product Launch" : "corporate",
-    "Christmas Party" : "corporate", 
-    "Seminar / Conference": "conference",
-    "Wedding" : "wedding",
-    "Concert / Live Show" : "concert",
-    "Birthday / Debut" : "birthday",
-    "Livestream / Hybrid Event" : "other",
-    "Fiesta / Sports Event" : "other",
-    "Graduation / School Event" : "other",
-    "Church Event": "other",
-}
+TOP_ITEMS = 10                  # items listed per category in the item-level outlook
+ITEM_SHARE_MONTHS = 24          # item shares are taken from the most recent N months of history
 
-EVENT_TYPES = ["corporate", "conference", "wedding", "concert", "birthday", "other"]
-EVENT_TYPE_LABELS = {
-    "all": "All events",
-    "corporate": "Corporate",
-    "conference": "Conference / Seminar",
+UNSPECIFIED_TYPE = "Unspecified"    # only used if a quotation has a blank event_type
+
+# StreamSync bookings store a short event_type (database enum). Each one is matched to the dataset's
+# event type with the same meaning, so system bookings join the right forecast instead of an "Other" group.
+# "other" comes from the booking form's Webinar and Sports / Esports Broadcast options, which are
+# livestreamed events.
+SYSTEM_TO_DATASET_TYPE = {
+    "corporate": "Corporate Event",
+    "conference": "Seminar / Conference",
     "wedding": "Wedding",
-    "concert": "Concert",
-    "birthday": "Birthday",
-    "other": "Other Events",
+    "concert": "Concert / Live Show",
+    "birthday": "Birthday / Debut",
+    "other": "Livestream / Hybrid Event",
+}
+SYSTEM_DEFAULT_TYPE = "Livestream / Hybrid Event"
+
+# Dataset event type -> database enum, only for the event_type column of demand_forecasts
+# (the full dataset event type is stored in model_params.group).
+DATASET_TO_DB_ENUM = {
+    "Corporate Event": "corporate",
+    "Product Launch": "corporate",
+    "Christmas Party": "corporate",
+    "Seminar / Conference": "conference",
+    "Wedding": "wedding",
+    "Concert / Live Show": "concert",
+    "Birthday / Debut": "birthday",
 }
 
-#AIC search grids. The aggregate series gets a wider search; pre-type series are
-# smaller and noisier, so a compact grind keeps refits fast. 
+ALL_LABEL = "All events"
+
+#AIC search grids. The aggregate series gets a wider search; per-type and per-category series are
+# smaller and noisier, so a compact grid keeps refits fast.
 GRID_ALL = {"p": range(0,3), "d": range(0,2), "q": range(0,3),
             "seasonal": [(0, 0, 0), (1, 0, 0), (0, 1, 1)]}
 GRID_TYPE = {"p": range(0, 2), "d": range(0, 1), "q": range(0, 2),
@@ -98,46 +119,187 @@ CACHE_PATH = DATASET_PATH.parent / "arima_cache.json"
 _state: dict[str, Any] = {"result": None, "fingerprint": None, "refreshing": False, "last_error": None}
 _state_lock = threading.Lock()
 _compute_lock = threading.Lock()
-_dataset_cache: dict[str, Any] = {"mtime": None, "events": None, "category_share": None}
+_dataset_cache: dict[str, Any] = {"key": None, "data": None}
 
 # for data loading --------------------------------------------------------------------------------------------------------------
 def _month_start(d) -> pd.Timestamp:
     return pd.Timestamp(d).to_period("M").to_timestamp()
 
+
+def _mtime(path: Path):
+    return path.stat().st_mtime if path.exists() else None
+
+
+def _parse_dates(values: pd.Series) -> pd.Series:
+    """Dates are DD/MM/YYYY (the format the monthly summary was built from). Any other format is
+    read day-first as a fallback. Blank -> NaT."""
+    text = values.astype(str).str.strip()
+    parsed = pd.to_datetime(text, format="%d/%m/%Y", errors="coerce")
+    other = parsed.isna() & (text != "")
+    if other.any():
+        parsed[other] = pd.to_datetime(text[other], dayfirst=True, errors="coerce")
+    return parsed
+
+
+def _read_line_items() -> pd.DataFrame:
+    """The quotation line items: the first 9 columns (the columns after the blank one are a pivot summary)."""
+    raw = pd.read_csv(DATASET_PATH, encoding="utf-8-sig", usecols=range(9), dtype=str, keep_default_na=False)
+    raw.columns = [c.strip() for c in raw.columns]
+    for col in raw.columns:
+        raw[col] = raw[col].str.strip()
+    raw = raw[raw["quotation_ref"] != ""].copy()
+    raw["date"] = _parse_dates(raw["event_date"])
+    raw["month"] = raw["date"].dt.to_period("M").dt.to_timestamp()
+    raw["units"] = pd.to_numeric(raw["Quantity_Borrowed"], errors="coerce").fillna(0)
+    raw["event_type"] = raw["event_type"].replace("", UNSPECIFIED_TYPE)
+    return raw
+
+
+def _read_monthly_category(line_items: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """
+    Units borrowed and events per equipment category per month, as DataFrame[month, category, units, events].
+    The monthly summary file is used for the months it covers; any other month that has dated quotations
+    (for example quotations added after the summary was made) is computed from the line items, so every
+    quotation is counted. Returns (table, description of the source).
+    """
+    items = line_items[(line_items["Category"] != "") & line_items["month"].notna()]
+    from_items = (
+        items.groupby(["month", "Category"])
+        .agg(units=("units", "sum"), events=("quotation_ref", "nunique"))
+        .reset_index()
+        .rename(columns={"Category": "category"})
+    )
+
+    if not MONTHLY_CATEGORY_PATH.exists():
+        print(f"[arima] {MONTHLY_CATEGORY_PATH.name} not found - equipment totals computed from the quotation line items")
+        return from_items, "quotation line items"
+
+    summary = pd.read_csv(MONTHLY_CATEGORY_PATH, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+    summary.columns = [c.strip() for c in summary.columns]
+    summary = pd.DataFrame({
+        "month": pd.to_datetime(summary["month"].str.strip(), format="%Y-%m", errors="coerce"),
+        "category": summary["Category"].str.strip(),
+        "units": pd.to_numeric(summary["Total_Quantity"], errors="coerce").fillna(0),
+        "events": pd.to_numeric(summary["Number_of_Events"], errors="coerce").fillna(0),
+    })
+    summary = summary[summary["month"].notna() & (summary["category"] != "")]
+
+    covered = set(summary["month"])
+    extra = from_items[~from_items["month"].isin(covered)]
+    table = pd.concat([summary, extra], ignore_index=True)
+    source = f"{MONTHLY_CATEGORY_PATH.name}"
+    if len(extra):
+        source += f" + {extra['month'].nunique()} month(s) from the quotation line items"
+    return table, source
+
+
+def _name_key(text) -> str:
+    """Matching key for equipment names: case, spacing, punctuation and simple plurals are ignored,
+    so "HDMI Splitters" and "hdmi splitter" are the same item."""
+    words = re.sub(r"[^a-z0-9]+", " ", str(text).lower()).split()
+    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words)
+
+
+def _clean_name(text) -> str:
+    return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def _item_usage(line_items: pd.DataFrame) -> pd.DataFrame:
+    """
+    Dated line items with an item name, as DataFrame[month, category, quotation_ref, units, item_name].
+    Names that differ only in case, spacing, punctuation or plural ("HDMI Splitter" / "hdmi splitters")
+    are one item, shown with its most common spelling in the dataset.
+    """
+    items = line_items[
+        (line_items["Equipment_Name"] != "") & (line_items["Category"] != "") & line_items["month"].notna()
+    ].copy()
+    items["key"] = items["Equipment_Name"].map(_name_key)
+    items = items[items["key"] != ""]
+    items["clean"] = items["Equipment_Name"].map(_clean_name)
+    spelling = items.groupby(["Category", "key"])["clean"].agg(lambda s: s.value_counts().index[0])
+    items["item_name"] = [spelling[(c, k)] for c, k in zip(items["Category"], items["key"])]
+    return items.rename(columns={"Category": "category"})[
+        ["month", "category", "quotation_ref", "units", "item_name"]
+    ].reset_index(drop=True)
+
+
+def _item_breakdown(usage: pd.DataFrame, category: str, end: pd.Timestamp, peak_units, total_units) -> dict:
+    """Top items of one category over the last ITEM_SHARE_MONTHS months, with each item's share of the
+    category's units applied to the category's ARIMA unit forecast."""
+    win_start = end - pd.DateOffset(months=ITEM_SHARE_MONTHS - 1)
+    u = usage[(usage["category"] == category) & (usage["month"] >= win_start) & (usage["month"] <= end)]
+    cat_units = float(u["units"].sum())
+    grouped = (
+        u.groupby("item_name")
+        .agg(units=("units", "sum"), events=("quotation_ref", "nunique"))
+        .reset_index()
+        .sort_values("units", ascending=False)
+    )
+    grouped = grouped[grouped["units"] > 0]
+
+    def row(r):
+        share = r["units"] / cat_units if cat_units else 0.0
+        return {
+            "name": r["item_name"],
+            "units_recent": int(r["units"]),
+            "events_recent": int(r["events"]),
+            "share_of_category_pct": round(share * 100, 1),
+            "avg_units_per_event": round(r["units"] / r["events"], 1) if r["events"] else 0.0,
+            "forecast_units_peak": round(peak_units * share, 1) if peak_units is not None else None,
+            "forecast_units_total": round(total_units * share, 1) if total_units is not None else None,
+        }
+
+    return {
+        "item_window": f"{win_start.strftime('%Y-%m')} to {end.strftime('%Y-%m')}",
+        "item_events": int(u["quotation_ref"].nunique()),
+        "items": [row(r) for _, r in grouped.head(TOP_ITEMS).iterrows()],
+    }
+
+
 def _load_dataset():
-    """Returns (events DataFrame[month, event_type], category share dict). Cached by file mtime."""
+    """
+    Returns a dict with:
+      events            one row per quotation: [quotation_ref, month (NaT if undated), event_type]
+      category_share    share of ALL quotations (dated and undated) that used each equipment category
+      category_monthly  [month, category, units, events]
+      category_upcoming units already quoted per category for each month (dated quotations)
+      category_source   where the monthly equipment totals came from
+    Cached until either file changes.
+    """
     if not DATASET_PATH.exists():
         raise FileNotFoundError(
             f"Quotation dataset not found at {DATASET_PATH}. "
             f"Put {DATASET_PATH.name} in the backend's data/ folder."
         )
 
-    mtime = DATASET_PATH.stat().st_mtime
-    if _dataset_cache["mtime"] == mtime:
-        return _dataset_cache["events"], _dataset_cache["category_share"]
+    key = (_mtime(DATASET_PATH), _mtime(MONTHLY_CATEGORY_PATH))
+    if _dataset_cache["key"] == key:
+        return _dataset_cache["data"]
 
+    raw = _read_line_items()
 
-    # Only the fist 9 columns are the line-item table; the columns after the blank one are a pivot summary. 
-    raw = pd.read_csv(DATASET_PATH, encoding="utf-8-sig", usecols=range(9))
-    raw = raw.dropna(subset=["quotation_ref", "event_date"])
+    # One event per quotation. A quotation keeps its first non-blank date and event type.
+    quotes = raw.sort_values("date", na_position="last").drop_duplicates("quotation_ref")
+    events = quotes[["quotation_ref", "month", "event_type"]].reset_index(drop=True)
 
-    #Dates are DD/MM/YYYY
-    quotes = raw.drop_duplicates("quotation_ref").copy()
-    quotes["date"] = pd.to_datetime(quotes["event_date"].astype(str). str.strip(), format="%d/%m/%Y", errors="coerce")
-    quotes = quotes.dropna(subset=["date"])
-    events = pd.DataFrame({
-        "month" : quotes["date"].dt.to_period("M").dt.to_timestamp(),
-        "event_type": quotes["event_type"].map(DATASET_EVENT_TYPE_MAP).fillna("other"),
-    })
-
-    #Share of events that needed each equipment category (for the equipment demand outlook)
-    per_quote = raw.groupby("quotation_ref")["Category"].apply(lambda s: set(s.dropna()))
+    #Share of events that needed each equipment category (for the equipment demand outlook).
+    # All quotations count here, including the undated ones.
+    per_quote = raw.groupby("quotation_ref")["Category"].apply(lambda s: {c for c in s if c})
     total = len(per_quote)
     categories = sorted({c for cats in per_quote for c in cats})
     category_share = {c: sum(c in cats for cats in per_quote) / total for c in categories} if total else {}
 
-    _dataset_cache.update(mtime=mtime, events=events, category_share=category_share)
-    return events, category_share
+    category_monthly, category_source = _read_monthly_category(raw)
+
+    data = {
+        "events": events,
+        "category_share": category_share,
+        "category_monthly": category_monthly,
+        "category_source": category_source,
+    }
+    data["item_usage"] = _item_usage(raw)
+    _dataset_cache.update(key=key, data=data)
+    return data
 
 
 # The shared Supabase client (HTTP/2) is not safe to use from several threads at the same time.
@@ -187,7 +349,7 @@ def _fetch_system_bookings():
                 continue
             successful.append({
                 "month": month,
-                "event_type": b.get("event_type") if b.get("event_type") in EVENT_TYPES else "other",
+                "event_type": SYSTEM_TO_DATASET_TYPE.get(b.get("event_type"), SYSTEM_DEFAULT_TYPE),
             })
     if skipped:
         print(f"[arima] ignored {skipped} booking(s) with an impossible event date - check the bookings table")
@@ -197,36 +359,51 @@ def _fetch_system_bookings():
     return df
 
 
-def _dataset_hash() -> str:
-    """Content hash of the dataset (line endings ignored), so the saved forecast stays valid after
-    uploading the project to GitHub, another laptop, or a server like Render."""
-    return hashlib.sha256(DATASET_PATH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-
-
 def _gather_inputs():
-    dataset_events, category_share = _load_dataset()
+    data = _load_dataset()
+    dataset_events = data["events"]
     system_events = _fetch_system_bookings()
     current_month = _month_start(date.today())
 
-    #History = months that are already over. Succesful bookings in the current or feature
-    # months are "already booked" and are shown next to the forecast instead
-    combined = pd.concat([dataset_events, system_events[system_events["month"] < current_month]], ignore_index=True)
-    upcoming = system_events[system_events["month"] >= current_month]
+    dated = dataset_events[dataset_events["month"].notna()][["month", "event_type"]]
+    undated_count = int(dataset_events["month"].isna().sum())
 
+    #History = months that are already over. Dated quotations and successful bookings in the current
+    # or future months are "already booked" and are shown next to the forecast instead.
+    combined = pd.concat([
+        dated[dated["month"] < current_month],
+        system_events[system_events["month"] < current_month],
+    ], ignore_index=True)
+    upcoming = pd.concat([
+        dated[dated["month"] >= current_month],
+        system_events[system_events["month"] >= current_month],
+    ], ignore_index=True)
+
+    # Every event type found in the data, most common first.
+    all_types = pd.concat([dataset_events["event_type"], system_events["event_type"]])
+    event_types = all_types.value_counts().index.tolist()
 
     fingerprint_src = json.dumps({
         "settings": {"history_months": HISTORY_MONTHS, "version": MODEL_VERSION},
         "current": str(current_month.date()),
-        "dataset_hash": _dataset_hash(), 
+        "dataset_mtime": _mtime(DATASET_PATH),
+        "monthly_category_mtime": _mtime(MONTHLY_CATEGORY_PATH),
         "system" : sorted(f"{m.date()}|{t}" for m, t in zip(system_events["month"], system_events["event_type"]))
     })
 
     return {
         "combined": combined,
         "upcoming": upcoming,
-        "category_share": category_share,
+        "event_types": event_types,
+        "category_share": data["category_share"],
+        "category_monthly": data["category_monthly"],
+        "category_source": data["category_source"],
+        "item_usage": data["item_usage"],
         "current_month": current_month,
-        "dataset_count": len(dataset_events),
+        "dataset_quotations": int(len(dataset_events)),
+        "dataset_history": int((dated["month"] < current_month).sum()),
+        "dataset_upcoming": int((dated["month"] >= current_month).sum()),
+        "dataset_undated": undated_count,
         "system_count": len(system_events),
         "fingerprint": hashlib.sha256(fingerprint_src.encode()).hexdigest(),
     }
@@ -239,7 +416,7 @@ def _monthly_series(events: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp
 
 
 def _fit(y: np.ndarray, order, seasonal_order) :
-    from statsmodels.tsa.arima.model import ARIMA 
+    from statsmodels.tsa.arima.model import ARIMA
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -257,6 +434,8 @@ def _auto_arima(y: np.ndarray, grid, season: int = SEASON) :
         try:
             res = _fit(y, (p, d, q), seasonal)
             aic = float(res.aic)
+        except ImportError:
+            raise
         except Exception:
             continue
         if np.isfinite(aic) and (best is None or aic < best[0]):
@@ -275,37 +454,40 @@ def _mape(actual, predicted):
 
 def _rolling_backtest(values: np.ndarray, horizon: int, spacing: int, min_train: int, predict):
     """
-    Rolling-origin back-test. At each cut-off, 'predict(train, horizon)' forecasts the next
-    'horizon' periods, which are compared with what actually happend.
-    Returns (average MAPE, list of per-test results) or (None, []) if no test was possible.
+    Rolling-origin back-test. Steps further back past empty/zero test windows
+    until BACKTEST_ORIGINS valid tests are collected.
     """
     tests = []
     n = len(values)
-    for k in range(BACKTEST_ORIGINS):
-        cut = n - horizon - k * spacing 
+    k = 0
+    while len(tests) < BACKTEST_ORIGINS:
+        cut = n - horizon - k * spacing
+        k += 1
         if cut < min_train:
             break
         actual = values[cut:cut + horizon]
+        if not (actual > 0).any():
+            continue
         try:
             pred = np.clip(np.asarray(predict(values[:cut], horizon), float), 0, None)
         except Exception:
             continue
         mape = _mape(actual, pred)
         if mape is not None:
-            tests.append({"train_size" : int(cut), "mape": round(mape, 2), 
+            tests.append({"train_size": int(cut), "mape": round(mape, 2),
                           "actual": [int(a) for a in actual], "predicted": [int(round(x)) for x in pred]})
     if not tests:
         return None, []
-    tests.reverse() # oldest cut-off first
+    tests.reverse()  # oldest cut-off first
     return float(np.mean([t["mape"] for t in tests])), tests
 
 
 
 def _accuracy(mape, tests):
     return {
-        "mape": round(mape, 2) if mape is not None else None, 
+        "mape": round(mape, 2) if mape is not None else None,
         "confidence": round(max(0.0, 1 - mape / 100), 4) if mape is not None else None,
-        "method": "rolling-origin back-test", 
+        "method": "rolling-origin back-test",
         "tests": len(tests),
         "test_details": tests,
         "meets_target": (mape is not None and mape < MAPE_TARGET),
@@ -313,19 +495,25 @@ def _accuracy(mape, tests):
 
 
 
-def _forecast_series(y: pd.Series, grid, upcoming_counts: dict, group: str):
+def _forecast_series(y: pd.Series, grid, upcoming_counts: dict, group: str, label: str, metric: str = "bookings"):
     values = y.to_numpy()
-    aic, order, seasonal, res = _auto_arima(values, grid)
+    try:
+        aic, order, seasonal, res = _auto_arima(values, grid)
+    except RuntimeError:
+        # A very sparse series (e.g. an event type with only one or two dated quotations) can be
+        # impossible to fit. It is still shown, with its historical monthly average as the forecast.
+        return _average_series(y, upcoming_counts, group, label, metric)
 
     fc = res.get_forecast(steps=HORIZON)
     mean = np.clip(np.asarray(fc.predicted_mean, float), 0, None)
     ci = np.clip(np.asarray(fc.conf_int(alpha=INTERVAL_ALPHA), float), 0, None)
 
     # Rolling back-test with the chosen configuration, refitted at each cut-off
-    mape, tests = _rolling_backtest (
-        values, HORIZON, MONTHLY_ORIGIN_SPACING, min_train= 2 * SEASON, 
-        predict = lambda train, h: _fit(train, order, seasonal).forecast(steps=h),
-    )
+    min_m_train = min(2 * SEASON, max(6, len(values) - HORIZON))
+    mape, tests = _rolling_backtest(
+    values, HORIZON, MONTHLY_ORIGIN_SPACING, min_train=min_m_train,
+    predict=lambda train, h: _fit(train, order, seasonal).forecast(steps=h),
+)
 
     future_idx = pd.date_range(y.index[-1] + pd.offsets.MonthBegin(1), periods=HORIZON, freq="MS")
     forecast = []
@@ -341,16 +529,49 @@ def _forecast_series(y: pd.Series, grid, upcoming_counts: dict, group: str):
         })
 
     return {
-        "metric": "bookings",
+        "metric": metric,
         "group": group,
-        "label": EVENT_TYPE_LABELS[group], 
+        "label": label,
         "granularity": "month",
         "model": {
             "order": list(order),
             "seasonal_order": list(seasonal),
             "aic": round(aic, 2),
-            "name": _model_name(order, seasonal), 
-        }, 
+            "name": _model_name(order, seasonal),
+        },
+        "accuracy": _accuracy(mape, tests),
+        "history": [{"period": m.strftime("%Y-%m"), "value": int(v)} for m, v in zip(y.index, y)],
+        "forecast": forecast,
+    }
+
+
+def _average_series(y: pd.Series, upcoming_counts: dict, group: str, label: str, metric: str):
+    """Fallback for a series ARIMA cannot fit: the historical monthly average, with a 0..max range."""
+    values = y.to_numpy()
+    avg = float(y.mean()) if len(y) else 0.0
+    min_m_train = min(2 * SEASON, max(6, len(values) - HORIZON))
+    mape, tests = (
+    _rolling_backtest(
+        values, HORIZON, MONTHLY_ORIGIN_SPACING, min_train=min_m_train,
+        predict=lambda train, h: [float(np.mean(train))] * h,
+    )
+    if len(values) > HORIZON else (None, [])
+)
+    future_idx = pd.date_range(y.index[-1] + pd.offsets.MonthBegin(1), periods=HORIZON, freq="MS")
+    forecast = [{
+        "period": m.strftime("%Y-%m"),
+        "predicted": int(round(avg)),
+        "lower": 0,
+        "upper": int(np.ceil(y.max())) if len(y) else 0,
+        "booked": int(upcoming_counts.get(m.strftime("%Y-%m"), 0)),
+    } for m in future_idx]
+    return {
+        "metric": metric,
+        "group": group,
+        "label": label,
+        "granularity": "month",
+        "model": {"order": None, "seasonal_order": None, "aic": None,
+                  "name": "Historical average (too few dated events for ARIMA)"},
         "accuracy": _accuracy(mape, tests),
         "history": [{"period": m.strftime("%Y-%m"), "value": int(v)} for m, v in zip(y.index, y)],
         "forecast": forecast,
@@ -415,7 +636,7 @@ def _forecast_quarterly(monthly: pd.Series, upcoming_counts: dict):
     # Fully out-of-sample: the AIC order search is repeated using only the data before each cut-off.
     mape, tests = _rolling_backtest(
         values, Q_HORIZON, spacing=1, min_train=3 * Q_SEASON,
-        predict = lambda train, h: _auto_arima(train, GRID_QUARTER, season=Q_SEASON)[3].forecast(steps=h), 
+        predict = lambda train, h: _auto_arima(train, GRID_QUARTER, season=Q_SEASON)[3].forecast(steps=h),
     )
 
     future_idx = pd.date_range(q.index[-1] + pd.offsets.QuarterBegin(1, startingMonth=1), periods=Q_HORIZON, freq="QS")
@@ -432,14 +653,38 @@ def _forecast_quarterly(monthly: pd.Series, upcoming_counts: dict):
         })
 
     return {
-        "granularity": "quarter", 
+        "granularity": "quarter",
         "baselines": _baseline_comparison(values, mape, tests),
-        "model": {"order": list(order), "seasonal_order": list(seasonal), 
+        "model": {"order": list(order), "seasonal_order": list(seasonal),
                   "aic": round(aic, 2), "name": _model_name(order, seasonal)},
                   "accuracy": _accuracy(mape, tests),
                   "history": [{"period": _quarter_label(t), "value": int(v)} for t, v in zip(q.index, q)],
                   "forecast": forecast,
         }
+
+
+def _forecast_equipment(category_monthly: pd.DataFrame, start, end, current_month) -> list:
+    """
+    One ARIMA model per equipment category on the monthly units borrowed (StreamSync_Monthly_Category).
+    Units already quoted for the current and future months are reported as "booked".
+    """
+    results = []
+    for category in sorted(category_monthly["category"].unique()):
+        rows = category_monthly[category_monthly["category"] == category]
+        past = rows[rows["month"] < current_month]
+        y = past.groupby("month")["units"].sum().reindex(pd.date_range(start, end, freq="MS"), fill_value=0).astype(float)
+        upcoming = rows[rows["month"] >= current_month]
+        booked = {m.strftime("%Y-%m"): int(u) for m, u in upcoming.groupby("month")["units"].sum().items()}
+        print(f"[arima] fitting equipment units - {category}...")
+        try:
+            s = _forecast_series(y, GRID_TYPE, booked, category, category, metric="units")
+        except Exception as exc:
+            print(f"[arima] equipment {category} skipped: {exc}")
+            continue
+        events = past["events"].sum()
+        s["avg_units_per_event"] = round(float(past["units"].sum() / events), 1) if events else 0.0
+        results.append(s)
+    return results
 
 
 
@@ -452,18 +697,18 @@ def _model_name(order, seasonal):
 
 # ----------------------------------------------------------------------------------------------------------------------
 
-def _month_label(period: str) -> str: 
+def _month_label(period: str) -> str:
     return datetime.strptime(period, "%Y-%m").strftime("%b %Y")
 
 
-def _build_insights(all_series, type_series, category_share):
+def _build_insights(all_series, type_series, category_share, equipment_series):
     fc = all_series["forecast"]
     hist = {h["period"]: h["value"] for h in all_series["history"]}
     total = sum(f["predicted"] for f in fc)
     booked = sum(f["booked"] for f in fc)
     first, last = _month_label(fc[0]["period"]), _month_label(fc[-1]["period"])
 
-    # Compare with the same months one year earlier (fair for seasonal demand). 
+    # Compare with the same months one year earlier (fair for seasonal demand).
     last_year = [hist.get(f"{int(f['period'][:4]) -1}{f['period'][4:]}") for f in fc]
     known = [v for v in last_year if v is not None]
     yoy = None
@@ -480,41 +725,56 @@ def _build_insights(all_series, type_series, category_share):
     headline += f", peaking in {_month_label(peak['period'])} at ~{peak['predicted']} events."
 
     insights = [headline]
-    if peak["predicted"] > recent_avg * 1.2:
+    if recent_avg > 0 and peak["predicted"] > recent_avg * 1.2:
         insights.append(
             f"Peak rental period: {_month_label(peak['period'])} is expected to run "
             f"{(peak['predicted'] / recent_avg - 1) * 100:.0f}% above the 12-month average "
             f"({recent_avg:.1f} events/month). Schedule maintenance and staff leave before then."
         )
 
-    if booked: 
-        insights.append(f"{booked} successful booking(s) are already confirmed in StreamSync for this period.")
+    if booked:
+        insights.append(f"{booked} event(s) are already booked for this period (StreamSync bookings and dated quotations).")
 
     ranked = sorted(
         ((s["label"], sum(f["predicted"] for f in s["forecast"])) for s in type_series),
-        key=lambda x: x[1], reverse=True, 
+        key=lambda x: x[1], reverse=True,
     )
 
     if ranked and ranked[0][1] > 0:
         top = ", ".join(f"{name} (~{n})" for name, n in ranked[:2] if n > 0)
         insights.append(f"Highest expected demand by event type: {top}.")
 
-    equipment = [
-        {"category": c, "share": round(share * 100, 1),
-         "expected_events_peak": int(round(peak["predicted"] * share)),
-         "expected_events_total": int(round(total * share))}
-         for c, share in sorted(category_share.items(), key=lambda x: x[1], reverse=True)
-    ]
+    units_by_cat = {s["group"]: s for s in equipment_series}
+    equipment = []
+    for c, share in sorted(category_share.items(), key=lambda x: x[1], reverse=True):
+        item = {"category": c, "share": round(share * 100, 1),
+                "expected_events_peak": int(round(peak["predicted"] * share)),
+                "expected_events_total": int(round(total * share))}
+        s = units_by_cat.get(c)
+        if s:
+            peak_units = next((f for f in s["forecast"] if f["period"] == peak["period"]), s["forecast"][0])
+            item.update({
+                "units_forecast_peak": peak_units["predicted"],
+                "units_lower_peak": peak_units["lower"],
+                "units_upper_peak": peak_units["upper"],
+                "units_forecast_total": sum(f["predicted"] for f in s["forecast"]),
+                "units_booked_total": sum(f["booked"] for f in s["forecast"]),
+                "avg_units_per_event": s.get("avg_units_per_event"),
+                "units_model": s["model"]["name"],
+                "units_mape": s["accuracy"]["mape"],
+            })
+        equipment.append(item)
 
     if equipment:
         e = equipment[0]
-        insights.append(
-            f"Equipment demand: {e['category']} is needed in {e['share']:.0f}% of events, "
-            f"so expect ~{e['expected_events_peak']} {e['category']} jobs in {_month_label(peak['period'])}."
-        )
+        text = (f"Equipment demand: {e['category']} is needed in {e['share']:.0f}% of events, "
+                f"so expect ~{e['expected_events_peak']} {e['category']} jobs in {_month_label(peak['period'])}")
+        if "units_forecast_peak" in e:
+            text += f" (about {e['units_forecast_peak']} units borrowed)"
+        insights.append(text + ".")
 
     quarterly = all_series.get("quarterly")
-    if quarterly: 
+    if quarterly:
         nq = quarterly["forecast"][0]
         insights.append(
             f"Next quarter ({nq['period'].replace('-', ' ')}): about {nq['predicted']} events expected "
@@ -550,7 +810,7 @@ def _build_insights(all_series, type_series, category_share):
         insights.append(f"Forecast accuracy (rolling back-test, {m_acc['tests']} tests): monthly MAPE "
                         f"{m_acc['mape']:.1f}% ({verdict} the 15% target).")
     return headline, insights, equipment, {
-        "total": total, 
+        "total": total,
         "booked": booked,
         "yoy_pct": None if yoy is None else round(yoy, 1),
         "peak_period": peak["period"],
@@ -575,42 +835,62 @@ def _compute(inputs):
     if HISTORY_MONTHS is not None:
         start = max(start, end - pd.DateOffset(months=HISTORY_MONTHS - 1))
     upcoming_all = _counts_by_period(upcoming)
-    upcoming_by_type = {g: _counts_by_period(upcoming[upcoming["event_type"] == g]) for g in EVENT_TYPES}
 
     monthly_all = _monthly_series(combined, start, end)
     print(f"[arima] fitting {len(monthly_all)} months of history - all events...")
-    all_series = _forecast_series(monthly_all, GRID_ALL, upcoming_all, "all")
-    try: 
+    all_series = _forecast_series(monthly_all, GRID_ALL, upcoming_all, "all", ALL_LABEL)
+    try:
         all_series["quarterly"] = _forecast_quarterly(monthly_all, upcoming_all)
     except Exception as exc:
         print(f"[arima] quarterly model skipped: {exc}")
         all_series["quarterly"] = None
 
+    # Every event type in the data gets its own forecast (no minimum, no "Other" group).
     type_series = []
-    for g in EVENT_TYPES:
+    for g in inputs["event_types"]:
         y = _monthly_series(combined[combined["event_type"] == g], start, end)
-        if y.sum() < 12:
-            continue
+        booked = _counts_by_period(upcoming[upcoming["event_type"] == g])
         print(f"[arima] fitting {g}...")
-        try: 
-            type_series.append(_forecast_series(y, GRID_TYPE, upcoming_by_type.get(g, {}), g))
+        try:
+            type_series.append(_forecast_series(y, GRID_TYPE, booked, g, g))
         except Exception as exc:
-            print(f"[arima] skipped {g}: {exc}")
+            print(f"[arima] {g}: ARIMA failed ({exc}) - showing its historical average instead")
+            type_series.append(_average_series(y, booked, g, g, "bookings"))
 
-    headline, insights, equipment, summary = _build_insights(all_series, type_series, inputs["category_share"])
+    equipment_series = _forecast_equipment(inputs["category_monthly"], start, end, inputs["current_month"])
+
+    headline, insights, equipment, summary = _build_insights(
+        all_series, type_series, inputs["category_share"], equipment_series)
+    # Item-level outlook per category (opened by clicking a category card on the dashboard)
+    for item in equipment:
+        item.update(_item_breakdown(inputs["item_usage"], item["category"], end,
+                                    item.get("units_forecast_peak"), item.get("units_forecast_total")))
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "headline": headline,
         "insights": insights,
         "summary": summary,
         "equipment_outlook": equipment,
+        "equipment_series": equipment_series,
         "accuracy": _accuracy_summary(all_series),
         "sources": {
-            "dataset_events": inputs["dataset_count"],
+            # dataset_events = dated quotations used as training history (shown in Model Details)
+            "dataset_events": inputs["dataset_history"],
+            "dataset_quotations": inputs["dataset_quotations"],
+            "dataset_upcoming": inputs["dataset_upcoming"],
+            "dataset_undated": inputs["dataset_undated"],
             "system_events": inputs["system_count"],
+            "event_types": len(inputs["event_types"]),
+            "equipment_source": inputs["category_source"],
             "history_start": start.strftime("%Y-%m"),
             "history_end": end.strftime("%Y-%m"),
-            "rule": "Dataset quotations + StreamSync bookings that are completed, or approved with a verified downpayment.",
+            "rule": (
+                f"All {inputs['dataset_quotations']} dataset quotations are used: "
+                f"{inputs['dataset_history']} dated in past months train the model, "
+                f"{inputs['dataset_upcoming']} dated in upcoming months count as already booked, and "
+                f"{inputs['dataset_undated']} without an event date count toward the equipment shares. "
+                "Plus StreamSync bookings that are completed, or approved with a verified downpayment."
+            ),
         },
         "series": [all_series] + type_series,
     }
@@ -626,7 +906,7 @@ def _accuracy_summary(all_series):
     return {
         "target": MAPE_TARGET,
         "headline_metric": "quarterly" if q_mape is not None else "monthly",
-        "headline_mape": headline, 
+        "headline_mape": headline,
         "quarterly_mape": q_mape,
         "monthly_mape": m_mape,
         "meets_target": headline is not None and headline < MAPE_TARGET,
@@ -641,11 +921,12 @@ def _save_to_db(result):
             for f in s["forecast"]:
                 rows.append({
                     "forecast_month": f"{f['period']}-01",
-                    "event_type": None if s["group"] == "all" else s["group"],
+                    # the column is the database enum; the full dataset event type is in model_params.group
+                    "event_type": None if s["group"] == "all" else DATASET_TO_DB_ENUM.get(s["group"], "other"),
                     "predicted_bookings": f["predicted"],
                     "confidence_score": s["accuracy"]["confidence"] if s["accuracy"]["confidence"] is not None else 0,
-                    "model_params": {**s["model"], "mape": s["accuracy"]["mape"],
-                                     "quarterly_mape": result["accuracy"]["quarterly_mape"] if s["group"] == "all" else None, 
+                    "model_params": {**s["model"], "group": s["group"], "mape": s["accuracy"]["mape"],
+                                     "quarterly_mape": result["accuracy"]["quarterly_mape"] if s["group"] == "all" else None,
                                      "lower": f["lower"], "upper": f["upper"]},
                 })
 
@@ -685,7 +966,7 @@ def _refresh(inputs, force=False):
                 _state["refreshing"] = False
                 return _state["result"]
 
-        try: 
+        try:
             result = _compute(inputs)
             _save_disk_cache(inputs["fingerprint"], result)
             with _state_lock:
@@ -702,7 +983,7 @@ def _refresh(inputs, force=False):
 
 def get_forecast(force: bool = False) -> dict:
     """
-    Returns the latest forecast. If the input data changed since the last fit, the cached 
+    Returns the latest forecast. If the input data changed since the last fit, the cached
     forecast  is returned right away and a refit runs in the background (refreshing=True).
     The very first call (or force=True) fits synchronously.
     """
@@ -737,7 +1018,7 @@ def _background_refresh(inputs):
 
 def warm_up():
     """Called at server start so the first admin page load is fast"""
-    try: 
+    try:
         get_forecast()
         print("[arima] forecast ready")
     except Exception as exc:

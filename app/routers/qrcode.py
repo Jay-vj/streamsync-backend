@@ -21,6 +21,8 @@ class ScanRequest(BaseModel):
 def get_equipment_qrcode(equipment_id: int, user=Depends(get_current_user)):
     """Generates a QR code image (base64 PNG) encoding this equipment's ID.
     Staff/admin print or display this to attach to the physical item."""
+    if user.get("role") not in ("staff", "admin"):
+        raise HTTPException(status_code=403, detail="Staff or admin access required")
     equipment = supabase.table("equipment").select("id, name").eq("id", equipment_id).execute()
     if not equipment.data:
         raise HTTPException(status_code=404, detail="Equipment not found")

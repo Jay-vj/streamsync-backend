@@ -1,0 +1,396 @@
+﻿month,Category,Total_Quantity,Number_of_Events
+2020-01,Lights and Sounds,20,3
+2020-01,Livestream Rental,37,3
+2020-01,Projector Rental,0,0
+2020-01,General Equipment,0,0
+2020-01,Company Office Equipment,4,3
+2020-02,Lights and Sounds,16,3
+2020-02,Livestream Rental,43,3
+2020-02,Projector Rental,0,0
+2020-02,General Equipment,0,0
+2020-02,Company Office Equipment,1,1
+2020-03,Lights and Sounds,11,3
+2020-03,Livestream Rental,33,3
+2020-03,Projector Rental,0,0
+2020-03,General Equipment,0,0
+2020-03,Company Office Equipment,2,1
+2020-04,Lights and Sounds,6,1
+2020-04,Livestream Rental,15,1
+2020-04,Projector Rental,0,0
+2020-04,General Equipment,0,0
+2020-04,Company Office Equipment,1,1
+2020-05,Lights and Sounds,19,4
+2020-05,Livestream Rental,70,4
+2020-05,Projector Rental,0,0
+2020-05,General Equipment,0,0
+2020-05,Company Office Equipment,5,4
+2020-06,Lights and Sounds,24,6
+2020-06,Livestream Rental,144,6
+2020-06,Projector Rental,0,0
+2020-06,General Equipment,0,0
+2020-06,Company Office Equipment,16,6
+2020-07,Lights and Sounds,1,1
+2020-07,Livestream Rental,15,1
+2020-07,Projector Rental,0,0
+2020-07,General Equipment,0,0
+2020-07,Company Office Equipment,4,1
+2020-08,Lights and Sounds,1,1
+2020-08,Livestream Rental,13,1
+2020-08,Projector Rental,0,0
+2020-08,General Equipment,0,0
+2020-08,Company Office Equipment,3,1
+2020-09,Lights and Sounds,23,12
+2020-09,Livestream Rental,237,12
+2020-09,Projector Rental,0,0
+2020-09,General Equipment,0,0
+2020-09,Company Office Equipment,44,12
+2020-10,Lights and Sounds,51,12
+2020-10,Livestream Rental,281,12
+2020-10,Projector Rental,0,0
+2020-10,General Equipment,0,0
+2020-10,Company Office Equipment,40,12
+2020-11,Lights and Sounds,42,9
+2020-11,Livestream Rental,222,9
+2020-11,Projector Rental,0,0
+2020-11,General Equipment,0,0
+2020-11,Company Office Equipment,23,8
+2020-12,Lights and Sounds,44,7
+2020-12,Livestream Rental,153,7
+2020-12,Projector Rental,0,0
+2020-12,General Equipment,0,0
+2020-12,Company Office Equipment,20,6
+2021-01,Lights and Sounds,33,6
+2021-01,Livestream Rental,150,6
+2021-01,Projector Rental,0,0
+2021-01,General Equipment,0,0
+2021-01,Company Office Equipment,18,6
+2021-02,Lights and Sounds,13,3
+2021-02,Livestream Rental,73,3
+2021-02,Projector Rental,0,0
+2021-02,General Equipment,0,0
+2021-02,Company Office Equipment,11,3
+2021-03,Lights and Sounds,35,3
+2021-03,Livestream Rental,102,3
+2021-03,Projector Rental,0,0
+2021-03,General Equipment,0,0
+2021-03,Company Office Equipment,9,3
+2021-04,Lights and Sounds,6,3
+2021-04,Livestream Rental,57,3
+2021-04,Projector Rental,0,0
+2021-04,General Equipment,0,0
+2021-04,Company Office Equipment,8,3
+2021-05,Lights and Sounds,53,8
+2021-05,Livestream Rental,190,8
+2021-05,Projector Rental,0,0
+2021-05,General Equipment,0,0
+2021-05,Company Office Equipment,24,8
+2021-06,Lights and Sounds,25,7
+2021-06,Livestream Rental,150,7
+2021-06,Projector Rental,0,0
+2021-06,General Equipment,0,0
+2021-06,Company Office Equipment,21,7
+2021-07,Lights and Sounds,73,6
+2021-07,Livestream Rental,162,7
+2021-07,Projector Rental,0,0
+2021-07,General Equipment,1,1
+2021-07,Company Office Equipment,17,7
+2021-08,Lights and Sounds,19,7
+2021-08,Livestream Rental,155,7
+2021-08,Projector Rental,0,0
+2021-08,General Equipment,0,0
+2021-08,Company Office Equipment,19,7
+2021-09,Lights and Sounds,48,15
+2021-09,Livestream Rental,361,16
+2021-09,Projector Rental,0,0
+2021-09,General Equipment,0,0
+2021-09,Company Office Equipment,41,16
+2021-10,Lights and Sounds,17,6
+2021-10,Livestream Rental,125,8
+2021-10,Projector Rental,0,0
+2021-10,General Equipment,0,0
+2021-10,Company Office Equipment,15,7
+2021-11,Lights and Sounds,22,3
+2021-11,Livestream Rental,86,3
+2021-11,Projector Rental,0,0
+2021-11,General Equipment,0,0
+2021-11,Company Office Equipment,6,3
+2021-12,Lights and Sounds,73,8
+2021-12,Livestream Rental,220,8
+2021-12,Projector Rental,0,0
+2021-12,General Equipment,0,0
+2021-12,Company Office Equipment,16,8
+2022-01,Lights and Sounds,13,3
+2022-01,Livestream Rental,59,3
+2022-01,Projector Rental,0,0
+2022-01,General Equipment,0,0
+2022-01,Company Office Equipment,5,3
+2022-02,Lights and Sounds,12,2
+2022-02,Livestream Rental,48,2
+2022-02,Projector Rental,0,0
+2022-02,General Equipment,0,0
+2022-02,Company Office Equipment,4,2
+2022-03,Lights and Sounds,18,5
+2022-03,Livestream Rental,103,5
+2022-03,Projector Rental,0,0
+2022-03,General Equipment,0,0
+2022-03,Company Office Equipment,10,5
+2022-04,Lights and Sounds,47,9
+2022-04,Livestream Rental,208,9
+2022-04,Projector Rental,0,0
+2022-04,General Equipment,0,0
+2022-04,Company Office Equipment,15,8
+2022-05,Lights and Sounds,4,2
+2022-05,Livestream Rental,50,3
+2022-05,Projector Rental,0,0
+2022-05,General Equipment,0,0
+2022-05,Company Office Equipment,4,2
+2022-06,Lights and Sounds,22,6
+2022-06,Livestream Rental,117,6
+2022-06,Projector Rental,0,0
+2022-06,General Equipment,0,0
+2022-06,Company Office Equipment,12,5
+2022-07,Lights and Sounds,6,4
+2022-07,Livestream Rental,17,4
+2022-07,Projector Rental,0,0
+2022-07,General Equipment,0,0
+2022-07,Company Office Equipment,1,1
+2022-08,Lights and Sounds,14,3
+2022-08,Livestream Rental,98,3
+2022-08,Projector Rental,0,0
+2022-08,General Equipment,0,0
+2022-08,Company Office Equipment,7,3
+2022-09,Lights and Sounds,10,3
+2022-09,Livestream Rental,93,5
+2022-09,Projector Rental,0,0
+2022-09,General Equipment,0,0
+2022-09,Company Office Equipment,7,3
+2022-10,Lights and Sounds,13,3
+2022-10,Livestream Rental,74,3
+2022-10,Projector Rental,0,0
+2022-10,General Equipment,0,0
+2022-10,Company Office Equipment,7,3
+2022-11,Lights and Sounds,16,4
+2022-11,Livestream Rental,80,6
+2022-11,Projector Rental,0,0
+2022-11,General Equipment,0,0
+2022-11,Company Office Equipment,8,3
+2022-12,Lights and Sounds,12,3
+2022-12,Livestream Rental,73,5
+2022-12,Projector Rental,0,0
+2022-12,General Equipment,0,0
+2022-12,Company Office Equipment,7,3
+2023-01,Lights and Sounds,5,1
+2023-01,Livestream Rental,29,1
+2023-01,Projector Rental,0,0
+2023-01,General Equipment,0,0
+2023-01,Company Office Equipment,1,1
+2023-02,Lights and Sounds,19,6
+2023-02,Livestream Rental,86,6
+2023-02,Projector Rental,0,0
+2023-02,General Equipment,0,0
+2023-02,Company Office Equipment,9,3
+2023-03,Lights and Sounds,21,5
+2023-03,Livestream Rental,69,7
+2023-03,Projector Rental,4,2
+2023-03,General Equipment,0,0
+2023-03,Company Office Equipment,4,2
+2023-04,Lights and Sounds,18,3
+2023-04,Livestream Rental,42,3
+2023-04,Projector Rental,0,0
+2023-04,General Equipment,0,0
+2023-04,Company Office Equipment,4,2
+2023-05,Lights and Sounds,2,1
+2023-05,Livestream Rental,2,1
+2023-05,Projector Rental,2,1
+2023-05,General Equipment,0,0
+2023-05,Company Office Equipment,0,0
+2023-06,Lights and Sounds,40,8
+2023-06,Livestream Rental,96,7
+2023-06,Projector Rental,2,1
+2023-06,General Equipment,0,0
+2023-06,Company Office Equipment,8,4
+2023-07,Lights and Sounds,0,0
+2023-07,Livestream Rental,0,0
+2023-07,Projector Rental,0,0
+2023-07,General Equipment,0,0
+2023-07,Company Office Equipment,0,0
+2023-08,Lights and Sounds,9,3
+2023-08,Livestream Rental,30,3
+2023-08,Projector Rental,4,2
+2023-08,General Equipment,0,0
+2023-08,Company Office Equipment,2,1
+2023-09,Lights and Sounds,7,4
+2023-09,Livestream Rental,6,3
+2023-09,Projector Rental,7,4
+2023-09,General Equipment,0,0
+2023-09,Company Office Equipment,0,0
+2023-10,Lights and Sounds,4,2
+2023-10,Livestream Rental,4,2
+2023-10,Projector Rental,4,2
+2023-10,General Equipment,0,0
+2023-10,Company Office Equipment,0,0
+2023-11,Lights and Sounds,96,8
+2023-11,Livestream Rental,190,9
+2023-11,Projector Rental,4,2
+2023-11,General Equipment,0,0
+2023-11,Company Office Equipment,14,6
+2023-12,Lights and Sounds,72,10
+2023-12,Livestream Rental,73,10
+2023-12,Projector Rental,14,6
+2023-12,General Equipment,1,1
+2023-12,Company Office Equipment,3,2
+2024-01,Lights and Sounds,99,4
+2024-01,Livestream Rental,72,5
+2024-01,Projector Rental,2,1
+2024-01,General Equipment,2,1
+2024-01,Company Office Equipment,4,2
+2024-02,Lights and Sounds,36,6
+2024-02,Livestream Rental,165,7
+2024-02,Projector Rental,6,2
+2024-02,General Equipment,0,0
+2024-02,Company Office Equipment,7,4
+2024-03,Lights and Sounds,81,6
+2024-03,Livestream Rental,193,7
+2024-03,Projector Rental,8,2
+2024-03,General Equipment,3,3
+2024-03,Company Office Equipment,10,5
+2024-04,Lights and Sounds,35,3
+2024-04,Livestream Rental,23,4
+2024-04,Projector Rental,4,2
+2024-04,General Equipment,1,1
+2024-04,Company Office Equipment,0,0
+2024-05,Lights and Sounds,0,0
+2024-05,Livestream Rental,0,0
+2024-05,Projector Rental,0,0
+2024-05,General Equipment,0,0
+2024-05,Company Office Equipment,0,0
+2024-06,Lights and Sounds,130,15
+2024-06,Livestream Rental,163,15
+2024-06,Projector Rental,14,5
+2024-06,General Equipment,2,2
+2024-06,Company Office Equipment,10,5
+2024-07,Lights and Sounds,32,4
+2024-07,Livestream Rental,45,4
+2024-07,Projector Rental,7,2
+2024-07,General Equipment,1,1
+2024-07,Company Office Equipment,2,1
+2024-08,Lights and Sounds,62,10
+2024-08,Livestream Rental,187,13
+2024-08,Projector Rental,6,3
+2024-08,General Equipment,1,1
+2024-08,Company Office Equipment,14,6
+2024-09,Lights and Sounds,86,11
+2024-09,Livestream Rental,85,10
+2024-09,Projector Rental,12,6
+2024-09,General Equipment,2,2
+2024-09,Company Office Equipment,2,1
+2024-10,Lights and Sounds,117,15
+2024-10,Livestream Rental,199,15
+2024-10,Projector Rental,10,5
+2024-10,General Equipment,3,3
+2024-10,Company Office Equipment,8,4
+2024-11,Lights and Sounds,343,22
+2024-11,Livestream Rental,453,27
+2024-11,Projector Rental,14,7
+2024-11,General Equipment,11,5
+2024-11,Company Office Equipment,23,12
+2024-12,Lights and Sounds,235,17
+2024-12,Livestream Rental,109,19
+2024-12,Projector Rental,18,9
+2024-12,General Equipment,9,5
+2024-12,Company Office Equipment,1,1
+2025-01,Lights and Sounds,167,9
+2025-01,Livestream Rental,186,12
+2025-01,Projector Rental,7,3
+2025-01,General Equipment,5,3
+2025-01,Company Office Equipment,4,2
+2025-02,Lights and Sounds,143,13
+2025-02,Livestream Rental,365,16
+2025-02,Projector Rental,15,6
+2025-02,General Equipment,5,4
+2025-02,Company Office Equipment,11,5
+2025-03,Lights and Sounds,125,26
+2025-03,Livestream Rental,670,26
+2025-03,Projector Rental,24,7
+2025-03,General Equipment,5,5
+2025-03,Company Office Equipment,19,13
+2025-04,Lights and Sounds,126,11
+2025-04,Livestream Rental,280,16
+2025-04,Projector Rental,19,6
+2025-04,General Equipment,1,1
+2025-04,Company Office Equipment,8,5
+2025-05,Lights and Sounds,64,15
+2025-05,Livestream Rental,389,16
+2025-05,Projector Rental,6,3
+2025-05,General Equipment,6,3
+2025-05,Company Office Equipment,11,6
+2025-06,Lights and Sounds,340,17
+2025-06,Livestream Rental,483,19
+2025-06,Projector Rental,8,3
+2025-06,General Equipment,3,3
+2025-06,Company Office Equipment,10,7
+2025-07,Lights and Sounds,210,12
+2025-07,Livestream Rental,363,12
+2025-07,Projector Rental,11,5
+2025-07,General Equipment,9,8
+2025-07,Company Office Equipment,14,6
+2025-08,Lights and Sounds,219,17
+2025-08,Livestream Rental,462,15
+2025-08,Projector Rental,21,6
+2025-08,General Equipment,9,9
+2025-08,Company Office Equipment,23,9
+2025-09,Lights and Sounds,45,6
+2025-09,Livestream Rental,120,7
+2025-09,Projector Rental,2,1
+2025-09,General Equipment,1,1
+2025-09,Company Office Equipment,2,1
+2025-10,Lights and Sounds,202,14
+2025-10,Livestream Rental,208,16
+2025-10,Projector Rental,12,5
+2025-10,General Equipment,8,8
+2025-10,Company Office Equipment,3,2
+2025-11,Lights and Sounds,175,14
+2025-11,Livestream Rental,122,15
+2025-11,Projector Rental,12,4
+2025-11,General Equipment,5,5
+2025-11,Company Office Equipment,5,3
+2025-12,Lights and Sounds,235,11
+2025-12,Livestream Rental,155,13
+2025-12,Projector Rental,18,6
+2025-12,General Equipment,5,5
+2025-12,Company Office Equipment,4,2
+2026-01,Lights and Sounds,151,7
+2026-01,Livestream Rental,127,9
+2026-01,Projector Rental,12,4
+2026-01,General Equipment,4,4
+2026-01,Company Office Equipment,3,3
+2026-02,Lights and Sounds,341,8
+2026-02,Livestream Rental,151,12
+2026-02,Projector Rental,10,4
+2026-02,General Equipment,5,5
+2026-02,Company Office Equipment,6,4
+2026-03,Lights and Sounds,359,15
+2026-03,Livestream Rental,383,17
+2026-03,Projector Rental,4,1
+2026-03,General Equipment,21,12
+2026-03,Company Office Equipment,7,5
+2026-04,Lights and Sounds,205,5
+2026-04,Livestream Rental,111,8
+2026-04,Projector Rental,16,5
+2026-04,General Equipment,7,4
+2026-04,Company Office Equipment,1,1
+2026-05,Lights and Sounds,412,11
+2026-05,Livestream Rental,444,11
+2026-05,Projector Rental,0,0
+2026-05,General Equipment,17,11
+2026-05,Company Office Equipment,12,8
+2026-06,Lights and Sounds,1251,24
+2026-06,Livestream Rental,594,26
+2026-06,Projector Rental,0,0
+2026-06,General Equipment,39,22
+2026-06,Company Office Equipment,9,9
+2026-07,Lights and Sounds,260,5
+2026-07,Livestream Rental,354,10
+2026-07,Projector Rental,2,1
+2026-07,General Equipment,9,7
+2026-07,Company Office Equipment,8,7

@@ -3,13 +3,16 @@ import re
 import hmac
 import hashlib
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.config import supabase
+from app.dependencies.auth import get_current_user
+from app.utils.mailer import send_mail
 
 router = APIRouter(prefix="/otp", tags=["otp"])
 
@@ -146,4 +149,88 @@ def verify_otp(body: VerifyBody):
         raise HTTPException(400, "Incorrect code")
 
     supabase.table("otp_codes").update({"verified_at": now.isoformat()}).eq("id", row["id"]).execute()
+    return {"verified": True}
+
+# ---------------------------------------------------------------- Admin MFA (Email OTP)
+_ADMIN_MFA_LOCK = threading.Lock()
+_ADMIN_MFA_STORE: dict[str, dict] = {}
+
+
+class AdminMfaVerifyBody(BaseModel):
+    code: str
+
+
+def _mfa_hash(user_id: str, code: str) -> str:
+    pepper = (os.getenv("OTP_PEPPER") or os.getenv("CHECKIN_SECRET") or "streamsync-mfa").encode()
+    return hmac.new(pepper, f"admin-mfa:{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+@router.post("/admin-mfa/send")
+def send_admin_mfa(user=Depends(get_current_user)):
+    """Send a 6-digit MFA verification code to an authenticated admin's email."""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    email = user.get("email")
+    if not email:
+        raise HTTPException(status_code=400, detail="Admin account has no email address")
+
+    user_id = str(user["user_id"])
+    now = datetime.now(timezone.utc)
+    with _ADMIN_MFA_LOCK:
+        existing = _ADMIN_MFA_STORE.get(user_id)
+        if existing and now - existing["created_at"] < timedelta(seconds=RESEND_COOLDOWN_SECONDS):
+            raise HTTPException(429, f"Please wait {RESEND_COOLDOWN_SECONDS} seconds before requesting another code")
+        code = f"{secrets.randbelow(10**6):06d}"
+        _ADMIN_MFA_STORE[user_id] = {
+            "code_hash": _mfa_hash(user_id, code),
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=OTP_TTL_MINUTES),
+            "attempts": 0,
+        }
+
+    html = (
+        "<p>Your StreamSync Administrator MFA verification code is:</p>"
+        f"<h2 style='letter-spacing:4px;'>{code}</h2>"
+        f"<p>This code expires in {OTP_TTL_MINUTES} minutes. If you did not sign in, reset your password immediately.</p>"
+    )
+    try:
+        send_mail(
+            email,
+            "StreamSync Admin MFA Verification Code",
+            html,
+            text=f"Your StreamSync Admin MFA code is {code}. Valid for {OTP_TTL_MINUTES} minutes.",
+        )
+    except Exception as exc:
+        with _ADMIN_MFA_LOCK:
+            _ADMIN_MFA_STORE.pop(user_id, None)
+        print("[admin-mfa] mail send failed:", repr(exc))
+        raise HTTPException(status_code=502, detail="Could not send MFA email. Check mail configuration.")
+
+    return {"sent": True, "email": email}
+
+
+@router.post("/admin-mfa/verify")
+def verify_admin_mfa(body: AdminMfaVerifyBody, user=Depends(get_current_user)):
+    """Verify the 6-digit Admin MFA code."""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if not re.fullmatch(r"\d{6}", body.code.strip()):
+        raise HTTPException(status_code=400, detail="Enter the 6-digit code")
+
+    user_id = str(user["user_id"])
+    now = datetime.now(timezone.utc)
+    with _ADMIN_MFA_LOCK:
+        entry = _ADMIN_MFA_STORE.get(user_id)
+        if not entry:
+            raise HTTPException(status_code=400, detail="No active MFA code. Request a new one.")
+        if entry["expires_at"] < now:
+            _ADMIN_MFA_STORE.pop(user_id, None)
+            raise HTTPException(status_code=400, detail="MFA code expired. Request a new one.")
+        if entry["attempts"] >= MAX_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="Too many attempts. Request a new code.")
+        if not hmac.compare_digest(entry["code_hash"], _mfa_hash(user_id, body.code.strip())):
+            entry["attempts"] += 1
+            raise HTTPException(status_code=400, detail="Incorrect MFA code")
+        _ADMIN_MFA_STORE.pop(user_id, None)
+
     return {"verified": True}

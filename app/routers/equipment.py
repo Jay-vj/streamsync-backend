@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.config import supabase
 from app.dependencies.auth import get_current_user
+from app.utils.cache import cached, invalidate
 from app.utils.inventory import (
     FREQUENT_DAMAGE_THRESHOLD,
     availability_info,
@@ -129,23 +130,26 @@ def get_equipment(
 @router.get("/equipment/summary")
 def equipment_summary():
     """Totals for the Inventory summary cards (counts every row, not just one page)."""
-    rows = supabase.table("equipment").select(
-        "total_quantity, available_quantity, damaged_qty, under_repair_qty, lost_qty"
-    ).execute().data or []
-    s = {"total": 0, "available": 0, "deployed": 0, "damaged": 0, "under_repair": 0, "lost": 0}
-    for r in rows:
-        total = int(r.get("total_quantity") or 0)
-        avail = int(r.get("available_quantity") or 0)
-        dmg, rep, lost = (int(r.get(k) or 0) for k in ("damaged_qty", "under_repair_qty", "lost_qty"))
-        s["total"] += total
-        s["available"] += avail
-        s["damaged"] += dmg
-        s["under_repair"] += rep
-        s["lost"] += lost
-        s["deployed"] += max(0, total - avail - dmg - rep - lost)
-    s["unavailable"] = s["damaged"] + s["under_repair"] + s["lost"]
-    s["frequent_damage_threshold"] = FREQUENT_DAMAGE_THRESHOLD
-    return s
+    def _build():
+        rows = supabase.table("equipment").select(
+            "total_quantity, available_quantity, damaged_qty, under_repair_qty, lost_qty"
+        ).execute().data or []
+        s = {"total": 0, "available": 0, "deployed": 0, "damaged": 0, "under_repair": 0, "lost": 0}
+        for r in rows:
+            total = int(r.get("total_quantity") or 0)
+            avail = int(r.get("available_quantity") or 0)
+            dmg, rep, lost = (int(r.get(k) or 0) for k in ("damaged_qty", "under_repair_qty", "lost_qty"))
+            s["total"] += total
+            s["available"] += avail
+            s["damaged"] += dmg
+            s["under_repair"] += rep
+            s["lost"] += lost
+            s["deployed"] += max(0, total - avail - dmg - rep - lost)
+        s["unavailable"] = s["damaged"] + s["under_repair"] + s["lost"]
+        s["frequent_damage_threshold"] = FREQUENT_DAMAGE_THRESHOLD
+        return s
+
+    return cached("equipment:summary", 20, _build)
 
 
 # ---------------------------------------------------------------- add equipment

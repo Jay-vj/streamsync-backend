@@ -1,15 +1,17 @@
+import concurrent.futures
 import logging
 import os
 import re
 import time
 import uuid
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, BackgroundTasks, Header
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
 from app.config import supabase
+from app.utils.cache import cached
 
 logger = logging.getLogger(__name__)
 
@@ -175,16 +177,23 @@ def strip_markdown(text: str) -> str:
 
 def log_exchange(user_id, session_id, message, reply, response_ms=None):
     """Logging must never break the reply the user is waiting for."""
+    payload = {
+        "user_id": user_id,
+        "session_id": session_id,
+        "user_message": message,
+        "bot_response": reply,
+        "response_ms": response_ms,
+    }
     try:
-        supabase.table("chatbot_logs").insert({
-            "user_id": user_id,
-            "session_id": session_id,
-            "user_message": message,
-            "bot_response": reply,
-            "response_ms": response_ms,
-        }).execute()
-    except Exception:
-        logger.exception("Could not write chatbot_logs")
+        supabase.table("chatbot_logs").insert(payload).execute()
+    except Exception as exc:
+        if user_id is not None and "23503" in str(exc):
+            try:
+                supabase.table("chatbot_logs").insert({**payload, "user_id": None}).execute()
+                return
+            except Exception:
+                pass
+        logger.warning("Could not write chatbot_logs: %r", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +202,7 @@ def log_exchange(user_id, session_id, message, reply, response_ms=None):
 @router.get("/chatbot/config", response_model=ChatbotPublicConfig)
 def chatbot_config():
     """Lets the client-facing widget show/hide itself and use the admin's welcome message and delay."""
-    settings = get_settings()
+    settings = cached("chatbot:settings", 60, get_settings)
     return ChatbotPublicConfig(
         enabled=settings["enable_chatbot"],
         welcome_message=settings["welcome_message"],
@@ -202,8 +211,43 @@ def chatbot_config():
     )
 
 
+def _faq_fallback(message: str, faqs: list[dict]) -> str:
+    """Deterministic grounded fallback when the external Gemini API is unavailable or rate-limited."""
+    stop = {"what", "when", "where", "which", "who", "whom", "whose", "why", "how", "this", "that", "these", "those", "with", "your", "yours", "have", "has", "had", "from", "they", "them", "their", "will", "would", "could", "should", "about", "there", "here", "just", "mean", "does", "doing", "account", "name"}
+    tokens = {w for w in re.findall(r"[a-z0-9]{3,}", (message or "").lower()) if w not in stop}
+    best_faq, best_score = None, 0
+    for faq in faqs:
+        hay = f"{faq.get('question', '')} {faq.get('category', '')}".lower()
+        score = sum(1 for t in tokens if t in hay)
+        if score > best_score:
+            best_faq, best_score = faq, score
+    if best_faq and best_score >= 1:
+        return strip_markdown(best_faq.get("answer") or "")
+
+    text = (message or "").lower()
+    if any(k in text for k in ("book", "reserve", "schedule", "appointment")):
+        return (
+            "To book an event, sign in to your Client Portal, click Book Event, choose your service package "
+            "(Livestream, Lights & Sounds, or Projector), enter your event date and venue, and submit your request."
+        )
+    if any(k in text for k in ("pay", "gcash", "maya", "qr", "downpayment", "receipt")):
+        return (
+            "Once your booking is approved, you have 48 hours to pay the 50% downpayment via GCash or Maya QR "
+            "and upload your payment proof under Billing & Payments."
+        )
+    if any(k in text for k in ("cancel", "refund", "resched")):
+        return (
+            "You can review your refund eligibility and cancel an active booking from My Bookings. "
+            "Cancellations are subject to Livestream Manila's cancellation policy."
+        )
+    return (
+        "Our AI assistant is temporarily busy, but you can book events under Book Event, track approvals in "
+        "My Bookings, or upload payment proofs in Billing & Payments. You can also reach our team via the Contact form."
+    )
+
+
 @router.post("/chatbot", response_model=ChatResponse)
-def chat(req: ChatRequest, authorization: str | None = Header(None)):
+def chat(req: ChatRequest, background_tasks: BackgroundTasks, authorization: str | None = Header(None)):
     session_id = req.session_id or str(uuid.uuid4())
     settings = get_settings()
 
@@ -218,17 +262,37 @@ def chat(req: ChatRequest, authorization: str | None = Header(None)):
         log_exchange(logged_user_id, session_id, req.message, HANDOFF_REPLY)
         return ChatResponse(session_id=session_id, reply=HANDOFF_REPLY)
 
-    system_instruction = build_system_instruction(settings, get_active_faqs(), user)
+    faqs = cached("chatbot:faqs", 60, get_active_faqs)
+    system_instruction = build_system_instruction(settings, faqs, user)
 
     started = time.perf_counter()
-    response = client.models.generate_content(
-        model="gemini-3.6-flash",
-        contents=req.message,
-        config=types.GenerateContentConfig(system_instruction=system_instruction),
-    )
-    response_ms = int((time.perf_counter() - started) * 1000)
+    def _ask_gemini():
+        return client.models.generate_content(
+            model="gemini-flash-latest",
+            contents=req.message,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                max_output_tokens=220,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            ),
+        )
 
-    reply_text = strip_markdown(response.text)
-    log_exchange(logged_user_id, session_id, req.message, reply_text, response_ms)
+    reply_text = ""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_ask_gemini)
+    try:
+        response = future.result(timeout=15.0)
+        if response and getattr(response, "text", None):
+            reply_text = strip_markdown(response.text)
+    except Exception as exc:
+        logger.warning("Chatbot Gemini call failed or timed out: %r", exc)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if not reply_text:
+        reply_text = _faq_fallback(req.message, faqs)
+
+    response_ms = int((time.perf_counter() - started) * 1000)
+    background_tasks.add_task(log_exchange, logged_user_id, session_id, req.message, reply_text, response_ms)
 
     return ChatResponse(session_id=session_id, reply=reply_text)
