@@ -73,6 +73,7 @@ BASE_ORIGINS = [
     "http://localhost:5174",
     "http://localhost:3000",
     "https://streamsync-frontend.vercel.app",
+    "https://streamsync-frontend.thorjabella-09.workers.dev",
     "https://surround-kinswoman-anthill.ngrok-free.dev",
 ]
 
