@@ -10,6 +10,8 @@ from pydantic import BaseModel
 from app.config import supabase
 from app.dependencies.auth import get_current_user
 
+from typing import Any, cast
+
 # Re-use the client-payments logic so there is ONE set of verify rules
 # (proof_status / status / amount_paid / booking confirmation / client email).
 from .payments import VerifyBody, _signed_url
@@ -48,7 +50,8 @@ def require_admin(user: dict) -> None:
         raise HTTPException(status_code=403, detail="Admin access required")
 
 
-def _run(query, label: str):
+def _run(query, label: str = "Database query") -> list[dict[str, Any]]:
+
     """Execute a Supabase query; turn any failure into a clean HTTP error.
 
     Without this, a database error crashes the route and the browser reports it
@@ -56,7 +59,8 @@ def _run(query, label: str):
     the server (Render > Logs) instead of being sent to the browser.
     """
     try:
-        return query.execute().data or []
+        res = query.execute()
+        return cast(list[dict[str, Any]], res.data or [])
     except Exception as e:  # noqa: BLE001
         print(f"[admin_billing] {label} failed: {e}")
         raise HTTPException(status_code=500, detail=f"{label} failed. Please try again.")
@@ -265,11 +269,14 @@ def reject_payment_route(payment_id: int, body: RejectPaymentBody, user=Depends(
 def _load_rates() -> dict:
     """role (lower-case) -> rate. Falls back to built-in rates if the table is missing."""
     try:
-        rows = supabase.table("staff_pay_rates").select("role, rate").execute().data or []
+        rows = cast(
+            list[dict[str, Any]],
+            supabase.table("staff_pay_rates").select("role, rate").execute().data or [],
+        )
     except Exception as e:  # noqa: BLE001
         print(f"[admin_billing] staff_pay_rates unavailable, using fallback rates: {e}")
-        return dict(FALLBACK_RATES)
-    return {(r["role"] or "").strip().lower(): float(r["rate"]) for r in rows}
+        return dict(FALLBACK_RATES if False else FALLBACK_RATES)
+    return {str(r.get("role") or "").strip().lower(): float(r.get("rate") or 0) for r in rows}
 
 
 def _rate_for(role, rates: dict) -> float:
@@ -306,7 +313,11 @@ def save_rates(body: RatesBody, user=Depends(get_current_user)):
         clean[role] = round(item.rate, 2)
 
     try:
-        existing = [r["role"] for r in (supabase.table("staff_pay_rates").select("role").execute().data or [])]
+        role_rows = cast(
+            list[dict[str, Any]],
+            supabase.table("staff_pay_rates").select("role").execute().data or [],
+        )
+        existing = [r["role"] for r in role_rows]
         if clean:
             supabase.table("staff_pay_rates").upsert(
                 [{"role": k, "rate": v} for k, v in clean.items()], on_conflict="role"

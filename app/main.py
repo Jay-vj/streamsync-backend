@@ -72,8 +72,7 @@ BASE_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:5174",
     "http://localhost:3000",
-    "https://streamsync-frontend.vercel.app",
-    "https://streamsync-frontend.thorjabella-09.workers.dev",
+    "https://streamsync-frontend.livestreammanila-ph.workers.dev",
     "https://surround-kinswoman-anthill.ngrok-free.dev",
 ]
 
@@ -87,9 +86,8 @@ origins = list(dict.fromkeys(BASE_ORIGINS + env_origins))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    # Also allow Vercel preview deployments of the frontend, e.g.
-    # https://streamsync-frontend-abc123-stream-sync2.vercel.app
-    allow_origin_regex=r"https://streamsync-frontend(-[a-z0-9-]+)?\.vercel\.app",
+    # Also allow Cloudflare Workers (including preview subdomains) and Vercel/Pages deployments
+    allow_origin_regex=r"https://(([a-z0-9-]+-)?streamsync-frontend\.livestreammanila-ph\.workers\.dev|streamsync-frontend(-[a-z0-9-]+)?\.(vercel\.app|pages\.dev))",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

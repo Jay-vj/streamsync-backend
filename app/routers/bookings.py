@@ -3,7 +3,7 @@ from fastapi.responses import Response
 from app.dependencies.auth import get_current_user
 from app.config import supabase
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Any, Optional, List, cast
 from datetime import datetime, timedelta, timezone
 from app.services.booking_notification import send_approval_email, booking_contract_data
 from app.routers.promos import check_promo
@@ -517,19 +517,21 @@ def get_venue_distance(address: str = Query(..., min_length=5), user=Depends(get
         raise HTTPException(status_code=422, detail=str(e))
 
 
-def _attach_client_names(bookings: list) -> list:
+def _attach_client_names(bookings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # bookings.client_id -> users.id isn't a direct FK (it goes through
     # clients), so look up names/emails separately and merge them in.
-    client_ids = list({b["client_id"] for b in bookings if b.get("client_id")})
-    users_by_id = {}
+    rows = [b for b in (bookings or []) if isinstance(b, dict)]
+    client_ids = list({b["client_id"] for b in rows if b.get("client_id")})
+    users_by_id: dict[Any, dict[str, Any]] = {}
     if client_ids:
         users_result = supabase.table("users").select("id, name, email").in_("id", client_ids).execute()
-        users_by_id = {u["id"]: u for u in users_result.data}
-    for b in bookings:
+        user_rows = cast(list[dict[str, Any]], users_result.data or [])
+        users_by_id = {u["id"]: u for u in user_rows if isinstance(u, dict) and "id" in u}
+    for b in rows:
         client = users_by_id.get(b.get("client_id"))
-        b["client_name"] = client["name"] if client else "Unknown"
-        b["client_email"] = client["email"] if client else ""
-    return bookings
+        b["client_name"] = client.get("name", "Unknown") if client else "Unknown"
+        b["client_email"] = client.get("email", "") if client else ""
+    return rows
 
 
 @router.get("/")
