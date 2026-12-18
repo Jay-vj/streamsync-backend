@@ -2,10 +2,11 @@ import concurrent.futures
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Header
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -246,8 +247,41 @@ def _faq_fallback(message: str, faqs: list[dict]) -> str:
     )
 
 
+CHATBOT_RATE_LIMIT, CHATBOT_RATE_WINDOW = 20, 60
+_chat_hits: dict[str, list[float]] = {}
+_chat_hits_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(request: Request) -> None:
+    ip = _client_ip(request)
+    now = time.time()
+    with _chat_hits_lock:
+        hits = [t for t in _chat_hits.get(ip, []) if now - t < CHATBOT_RATE_WINDOW]
+        if len(hits) >= CHATBOT_RATE_LIMIT:
+            _chat_hits[ip] = hits
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please wait a minute before sending more messages.",
+            )
+        hits.append(now)
+        _chat_hits[ip] = hits
+
+
 @router.post("/chatbot", response_model=ChatResponse)
-def chat(req: ChatRequest, background_tasks: BackgroundTasks, authorization: str | None = Header(None)):
+def chat(
+    req: ChatRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(None),
+):
+    _enforce_rate_limit(request)
     session_id = req.session_id or str(uuid.uuid4())
     settings = get_settings()
 
